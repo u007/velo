@@ -1,0 +1,11 @@
+# veto build artifacts
+/veto
+/veto.exe
+/dist/
+*.exe
+
+# local veto store used when testing veto on this repo itself
+/.veto/
+
+# ocode session state
+/.ocode/
