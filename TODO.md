@@ -11,8 +11,9 @@ are complete; these remain.
 - [ ] Encrypt paths/tree names (currently readable metadata).
 - [ ] Encrypted legacy-store migration (currently refused: "migration is not
       supported").
-- [ ] Automated TTY test for the restore prompt (needs a pty; unit tests cover
-      the non-TTY refusal only).
+- [ ] Real pty end-to-end test for the interactive restore prompt. The prompt
+      parser and IO handling are unit-tested, and non-TTY refusal is covered;
+      the `term.IsTerminal` gate itself is a library call with no automated test.
 - [ ] Online GC while a watch holds the store (today `gc` refuses; prune runs
       its own GC inside snapshots with a grace window).
 - [ ] Windows CI run for the hardlink probe and EMLINK path (the EMLINK test is

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -969,6 +970,7 @@ func cmdRestore(p *parsed) error {
 		destDir = filepath.Join(s.cfg.Root, destDir)
 	}
 	overwrite := p.bools["overwrite"]
+	interactive := !overwrite && term.IsTerminal(int(os.Stdin.Fd()))
 	hashRef := p.value("hash")
 	fileRef := p.value("file")
 	if hashRef != "" {
@@ -982,7 +984,7 @@ func cmdRestore(p *parsed) error {
 		if len(matches) > 1 && fileRef == "" {
 			return fmt.Errorf("hash %q matches %d files; narrow with --file", hashRef, len(matches))
 		}
-		return restoreOne(s, matches[0].Snapshot, matches[0].Entry, destDir, overwrite)
+		return restoreOne(s, matches[0].Snapshot, matches[0].Entry, destDir, overwrite, interactive)
 	}
 	if len(p.positionals) == 0 {
 		return fmt.Errorf("restore needs a snapshot id")
@@ -1013,25 +1015,26 @@ func cmdRestore(p *parsed) error {
 		return fmt.Errorf("snapshot %s has no matching files", id)
 	}
 	for _, ent := range selected {
-		if err := restoreOne(s, id, ent, destDir, overwrite); err != nil {
+		if err := restoreOne(s, id, ent, destDir, overwrite, interactive); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// restoreOne restores one entry, prompting per differing file in a TTY.
-func restoreOne(s *rootSetup, id string, ent veto.Entry, destDir string, overwrite bool) error {
+// restoreOne restores one entry, prompting per differing file when the caller
+// reports an interactive terminal.
+func restoreOne(s *rootSetup, id string, ent veto.Entry, destDir string, overwrite, interactive bool) error {
 	force := overwrite
 	dst := filepath.Join(destDir, filepath.FromSlash(ent.Path))
-	if !overwrite && term.IsTerminal(int(os.Stdin.Fd())) {
+	if interactive {
 		if info, err := os.Stat(dst); err == nil && !info.IsDir() {
 			same, err := s.store.EntryMatchesFile(ent, dst)
 			if err != nil {
 				return err
 			}
 			if !same {
-				yes, err := promptOverwrite(ent.Path)
+				yes, err := askOverwrite(ent.Path, os.Stdin, os.Stderr)
 				if err != nil {
 					return err
 				}
@@ -1051,18 +1054,24 @@ func restoreOne(s *rootSetup, id string, ent veto.Entry, destDir string, overwri
 	return nil
 }
 
-func promptOverwrite(path string) (bool, error) {
-	fmt.Fprintf(os.Stderr, "overwrite %s? [y/N] ", path)
-	reader := bufio.NewReader(os.Stdin)
+// askOverwrite writes the prompt and reads one answer. Only "y" and "yes"
+// count as consent; everything else declines.
+func askOverwrite(path string, in io.Reader, out io.Writer) (bool, error) {
+	fmt.Fprintf(out, "overwrite %s? [y/N] ", path)
+	reader := bufio.NewReader(in)
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return false, fmt.Errorf("read confirmation for %s: %w", path, err)
 	}
+	return parseYes(line), nil
+}
+
+func parseYes(line string) bool {
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
-		return true, nil
+		return true
 	}
-	return false, nil
+	return false
 }
 
 func cmdTag(p *parsed) error {
