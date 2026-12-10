@@ -1,9 +1,12 @@
 package veto
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -144,5 +147,27 @@ func TestWatchMultiUsesOneWatcher(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&count); got != 1 {
 		t.Errorf("watchers created = %d, want 1", got)
+	}
+}
+
+// TestWatchLimitErrorMapping checks that kernel watch/open-file limits produce
+// actionable errors naming the setting to raise.
+func TestWatchLimitErrorMapping(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{syscall.ENOSPC, "fs.inotify.max_user_watches"},
+		{syscall.EMFILE, "ulimit -n"},
+	}
+	for _, c := range cases {
+		got := watchLimitError(c.err)
+		if !strings.Contains(got.Error(), c.want) {
+			t.Errorf("watchLimitError(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+	other := errors.New("boom")
+	if got := watchLimitError(other); !strings.Contains(got.Error(), "boom") {
+		t.Errorf("watchLimitError should wrap the cause, got %q", got)
 	}
 }

@@ -13,8 +13,6 @@ are complete; these remain.
       supported").
 - [ ] Automated TTY test for the restore prompt (needs a pty; unit tests cover
       the non-TTY refusal only).
-- [ ] Automated fsnotify watch-limit test (needs a lowered inotify limit or a
-      fake watcher; the error mapping is covered by code review).
 - [ ] Online GC while a watch holds the store (today `gc` refuses; prune runs
       its own GC inside snapshots with a grace window).
 - [ ] Windows CI run for the hardlink probe and EMLINK path (the EMLINK test is
