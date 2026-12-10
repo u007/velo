@@ -454,11 +454,12 @@ func (e *Engine) pruneLocked(retention time.Duration, keepID string) error {
 		if id == keepID {
 			continue
 		}
-		meta, err := e.Store.ReadMeta(id)
+		// The id carries the creation time, so pruning never opens manifests.
+		created, err := SnapshotTime(id)
 		if err != nil {
-			return fmt.Errorf("read meta %s while pruning: %w", id, err)
+			return fmt.Errorf("prune: %w", err)
 		}
-		if meta.CreatedAt.After(cutoff) {
+		if created.After(cutoff) {
 			continue
 		}
 		if err := os.Remove(e.Store.MetaPath(id)); err != nil && !errIsNotExist(err) {

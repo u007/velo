@@ -145,7 +145,7 @@ The store directory is always excluded, even from explicit includes.
 <dest>/
   FORMAT                  {"format":2,"encrypted":false}
   LAST                    latest snapshot id
-  meta/<id>.json          manifest: entries + added/modified/deleted lists
+  meta/<id>.json          gzip-compressed manifest: entries + added/modified/deleted lists (older plain-JSON manifests still read)
   objects/<hh>/<oid>      content-addressed objects (owner read-only)
   tags.json               name -> {snapshot, message, createdAt}
   .lock                   OS advisory lock held by watch

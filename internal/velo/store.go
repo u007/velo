@@ -1,6 +1,8 @@
 package velo
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -336,6 +338,16 @@ func (s *Store) ReadMeta(id string) (Meta, error) {
 	if err != nil {
 		return m, fmt.Errorf("read meta %s: %w", id, err)
 	}
+	// Manifests are gzip-compressed; plain JSON is from stores written before.
+	if bytes.HasPrefix(data, gzipMagic) {
+		zr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return m, fmt.Errorf("open compressed meta %s: %w", id, err)
+		}
+		if data, err = io.ReadAll(zr); err != nil {
+			return m, fmt.Errorf("decompress meta %s: %w", id, err)
+		}
+	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return m, fmt.Errorf("parse meta %s: %w", id, err)
 	}
@@ -354,12 +366,19 @@ func (s *Store) WriteMeta(m Meta) error {
 		m.Format = FormatCAS
 	}
 	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Path < m.Entries[j].Path })
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
+	// Compressed: a manifest lists every path, ~10x smaller as gzip.
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if err := json.NewEncoder(zw).Encode(m); err != nil {
 		return fmt.Errorf("encode meta %s: %w", m.ID, err)
 	}
-	return writeFileAtomic(s.MetaPath(m.ID), append(data, '\n'), 0o600)
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("compress meta %s: %w", m.ID, err)
+	}
+	return writeFileAtomic(s.MetaPath(m.ID), buf.Bytes(), 0o600)
 }
+
+var gzipMagic = []byte{0x1f, 0x8b}
 
 // ReadTags loads the tag table (empty when absent).
 func (s *Store) ReadTags() (map[string]Tag, error) {
@@ -436,6 +455,17 @@ func (s *Store) DeleteTag(name string) error {
 
 // NewSnapshotID returns a unique UTC timestamp id, suffixing -1, -2... when
 // two snapshots land in the same millisecond.
+// SnapshotTime returns the creation time encoded in a snapshot id, ignoring
+// the "-N" suffix added when two snapshots share a millisecond.
+func SnapshotTime(id string) (time.Time, error) {
+	base, _, _ := strings.Cut(id, "-")
+	t, err := time.Parse(SnapshotIDLayout, base)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("snapshot id %q has no valid time: %w", id, err)
+	}
+	return t, nil
+}
+
 func NewSnapshotID(now time.Time, exists func(string) (bool, error)) (string, error) {
 	base := now.UTC().Format(SnapshotIDLayout)
 	id := base

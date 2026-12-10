@@ -1,6 +1,7 @@
 package velo
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -175,5 +176,34 @@ func TestConfigNewKeys(t *testing.T) {
 	}
 	if _, err := LoadConfig(root, Overrides{}); err == nil {
 		t.Error("invalid watchMode must fail")
+	}
+}
+
+func TestSnapshotTimeFromID(t *testing.T) {
+	want := time.Date(2026, 12, 10, 4, 34, 47, 709e6, time.UTC)
+	for _, id := range []string{"20261210T043447.709Z", "20261210T043447.709Z-2"} {
+		got, err := SnapshotTime(id)
+		if err != nil || !got.Equal(want) {
+			t.Errorf("SnapshotTime(%q) = %v, %v; want %v", id, got, err, want)
+		}
+	}
+	if _, err := SnapshotTime("not-an-id"); err == nil {
+		t.Error("an id without a time must fail")
+	}
+}
+
+func TestManifestIsCompressed(t *testing.T) {
+	f := newFixture(t)
+	f.write(t, "a.txt", "data\n")
+	res := f.snapshot(t, time.Now())
+	raw, err := os.ReadFile(f.store.MetaPath(res.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, gzipMagic) {
+		t.Fatalf("manifest is not gzip: %q", raw[:min(len(raw), 16)])
+	}
+	if got := f.content(t, res.ID, "a.txt"); got != "data\n" {
+		t.Errorf("round trip content = %q", got)
 	}
 }

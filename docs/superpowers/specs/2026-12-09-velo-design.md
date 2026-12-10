@@ -40,7 +40,7 @@ escapes. `.veloignore` adds ignore patterns and is itself never snapshotted;
 ```
 <dest>/FORMAT                 {"format":2,"encrypted":bool}
 <dest>/LAST                   latest snapshot id
-<dest>/meta/<id>.json         manifest + added/modified/deleted
+<dest>/meta/<id>.json         gzip-compressed manifest + added/modified/deleted
 <dest>/objects/<hh>/<oid>     read-only content objects
 <dest>/tags.json              name -> {snapshot, message, createdAt}
 <dest>/.lock                  OS advisory lock
