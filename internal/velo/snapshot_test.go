@@ -418,6 +418,49 @@ func TestSizeAndBinaryGates(t *testing.T) {
 	}
 }
 
+func TestUnchangedBinaryIsNotReopened(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions enforced for the current user")
+	}
+	f := newFixture(t)
+	f.cfg.IgnoreBinary = true
+	rebuilt, err := BuildFilter(f.root, f.cfg.DestAbs, f.cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.filter = rebuilt
+	f.write(t, "a.txt", "text\n")
+	f.write(t, "bin.dat", "a\x00b")
+	f.snapshot(t, time.Now())
+
+	// An unreadable file proves the gate answered from memory, not by reading.
+	bin := filepath.Join(f.root, "bin.dat")
+	if err := os.Chmod(bin, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(bin, 0o644) })
+	gateFailed := func(res SnapshotResult) bool {
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "gate check bin.dat") {
+				return true
+			}
+		}
+		return false
+	}
+	if res := f.snapshot(t, time.Now()); gateFailed(res) {
+		t.Fatalf("unchanged binary was reopened: %v", res.Warnings)
+	}
+
+	// A changed mtime must force a fresh read.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(bin, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.snapshot(t, time.Now()); !gateFailed(res) {
+		t.Fatalf("changed binary was not re-read: %v", res.Warnings)
+	}
+}
+
 func TestChangesRecordedInMeta(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "a.txt", "one\n")

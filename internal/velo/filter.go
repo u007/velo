@@ -9,6 +9,7 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Pattern is one gitignore-subset pattern.
@@ -180,6 +181,11 @@ type Filter struct {
 	includes []*Pattern
 	cfg      Config
 	destRel  string // root-relative dest path; excludes the store from scans
+
+	// binSeen remembers files found binary, keyed by path with size and mtime,
+	// so a watch does not reopen unchanged binaries on every pass.
+	binMu   sync.Mutex
+	binSeen map[string]Fingerprint
 }
 
 // BuildFilter constructs a Filter for root/destAbs. cliIgnore/cliInclude are
@@ -321,15 +327,15 @@ func (f *Filter) MayDescend(rel string) bool {
 // GateSkipPath applies the size and binary gates to a file path. Explicit
 // includes bypass both. Reads at most 512 bytes, and only when the binary
 // gate is active.
-func (f *Filter) GateSkipPath(rel, path string, size int64) (bool, string, error) {
+func (f *Filter) GateSkipPath(rel, path string, fp Fingerprint) (bool, string, error) {
 	if f.Included(rel, false) {
 		return false, "", nil
 	}
-	if f.cfg.MaxSize > 0 && size > f.cfg.MaxSize {
+	if f.cfg.MaxSize > 0 && fp.Size > f.cfg.MaxSize {
 		return true, "size", nil
 	}
 	if f.cfg.IgnoreBinary {
-		binary, err := IsBinaryFile(path)
+		binary, err := f.isBinaryCached(rel, path, fp)
 		if err != nil {
 			return false, "", err
 		}
@@ -338,6 +344,43 @@ func (f *Filter) GateSkipPath(rel, path string, size int64) (bool, string, error
 		}
 	}
 	return false, "", nil
+}
+
+// isBinaryCached answers from binSeen when the file's size and mtime are
+// unchanged; otherwise it reads the file and remembers a binary verdict.
+func (f *Filter) isBinaryCached(rel, path string, fp Fingerprint) (bool, error) {
+	f.binMu.Lock()
+	seen, ok := f.binSeen[rel]
+	f.binMu.Unlock()
+	if ok && seen.Size == fp.Size && seen.MtimeUnixNano == fp.MtimeUnixNano {
+		return true, nil
+	}
+	binary, err := IsBinaryFile(path)
+	if err != nil {
+		return false, err
+	}
+	f.binMu.Lock()
+	if binary {
+		if f.binSeen == nil {
+			f.binSeen = map[string]Fingerprint{}
+		}
+		f.binSeen[rel] = fp
+	} else {
+		delete(f.binSeen, rel)
+	}
+	f.binMu.Unlock()
+	return binary, nil
+}
+
+// forgetBinaries drops remembered binaries that are no longer in the tree.
+func (f *Filter) forgetBinaries(live map[string]bool) {
+	f.binMu.Lock()
+	defer f.binMu.Unlock()
+	for rel := range f.binSeen {
+		if !live[rel] {
+			delete(f.binSeen, rel)
+		}
+	}
 }
 
 // GateExcluded applies the size and binary gates. Explicit includes bypass

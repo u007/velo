@@ -243,6 +243,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		live[p] = true
 	}
 	e.pathLock.purge(live)
+	opts.Filter.forgetBinaries(live)
 	res.ID = newID
 	res.Created = true
 	return res, nil
@@ -269,7 +270,7 @@ func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev
 		return ent, nil
 	}
 
-	skipped, reason, err := filter.GateSkipPath(rel, src, fp.Size)
+	skipped, reason, err := filter.GateSkipPath(rel, src, fp)
 	if err != nil {
 		return Entry{}, fmt.Errorf("gate check %s: %w", rel, err)
 	}
