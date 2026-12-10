@@ -16,6 +16,9 @@ are complete; these remain.
       the `term.IsTerminal` gate itself is a library call with no automated test.
 - [ ] Windows CI run for the hardlink probe and EMLINK path (the EMLINK test is
       `!windows`).
+- [ ] One-time `push`/`pull --verify` run against a real rclone remote. rclone
+      is absent on the dev host; fake-rclone tests cover argument construction
+      and failure propagation, not rclone's own check output.
 - [ ] `tag` mutations do not take `.write.lock`; a concurrent prune cleaning
       dangling tags can overwrite a tag write. Have tag writes take the same
       lock.
