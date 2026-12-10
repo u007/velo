@@ -91,40 +91,57 @@ func matchSegments(pat, segs []string) bool {
 	if len(segs) == 0 {
 		return false
 	}
-	ok, err := pathpkg.Match(pat[0], segs[0])
-	if err != nil || !ok {
+	if !segMatch(pat[0], segs[0]) {
 		return false
 	}
 	return matchSegments(pat[1:], segs[1:])
 }
 
-// matchesPrefix reports whether the pattern fully matches one path prefix.
-func (p *Pattern) matchesPrefix(prefixSegs []string, prefixIsDir bool) bool {
-	if p.DirOnly && !prefixIsDir {
-		return false
+// segMatch matches one glob segment. Plain names, the common case, skip the
+// slower glob matcher.
+func segMatch(pat, s string) bool {
+	if !strings.ContainsAny(pat, `*?[\`) {
+		return pat == s
 	}
-	if p.Anchored {
-		return matchSegments(p.Segments, prefixSegs)
+	if rest := pat[1:]; pat[0] == '*' && !strings.ContainsAny(rest, `*?[\`) {
+		return strings.HasSuffix(s, rest) // "*.pyc", "*~"
 	}
-	seg := p.Segments[0]
-	if seg == "**" {
-		return true
-	}
-	for _, s := range prefixSegs {
-		if ok, _ := pathpkg.Match(seg, s); ok {
-			return true
-		}
-	}
-	return false
+	ok, err := pathpkg.Match(pat, s)
+	return err == nil && ok
 }
 
 // Matches reports whether the pattern matches rel or any parent of rel
 // (matching a directory matches everything under it).
 func (p *Pattern) Matches(rel string, isDir bool) bool {
-	segs := splitRel(rel)
+	return p.matchesSegs(splitRel(rel), isDir)
+}
+
+func (p *Pattern) matchesSegs(segs []string, isDir bool) bool {
+	if !p.Anchored {
+		// One basename segment: match any path segment, but a dir-only
+		// pattern may not match a file's own name.
+		if len(segs) == 0 {
+			return false
+		}
+		if p.Segments[0] == "**" {
+			return !p.DirOnly || len(segs) > 1 || isDir
+		}
+		for j, s := range segs {
+			if p.DirOnly && j == len(segs)-1 && !isDir {
+				break
+			}
+			if segMatch(p.Segments[0], s) {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 1; i <= len(segs); i++ {
 		prefixIsDir := i < len(segs) || isDir
-		if p.matchesPrefix(segs[:i], prefixIsDir) {
+		if p.DirOnly && !prefixIsDir {
+			continue
+		}
+		if matchSegments(p.Segments, segs[:i]) {
 			return true
 		}
 	}
@@ -147,8 +164,7 @@ func (p *Pattern) MayMatchUnder(dirRel string) bool {
 		return false
 	}
 	for i, ds := range dirSegs {
-		ok, _ := pathpkg.Match(p.Segments[i], ds)
-		if !ok {
+		if !segMatch(p.Segments[i], ds) {
 			return false
 		}
 	}
@@ -267,8 +283,12 @@ func (f *Filter) Included(rel string, isDir bool) bool {
 	if f.inDest(rel) {
 		return false
 	}
+	return f.includedSegs(splitRel(rel), isDir)
+}
+
+func (f *Filter) includedSegs(segs []string, isDir bool) bool {
 	for _, p := range f.includes {
-		if p.Matches(rel, isDir) {
+		if p.matchesSegs(segs, isDir) {
 			return true
 		}
 	}
@@ -291,12 +311,13 @@ func (f *Filter) Ignored(rel string, isDir bool) bool {
 	if f.inDest(rel) {
 		return true
 	}
-	if f.Included(rel, isDir) {
+	segs := splitRel(rel)
+	if f.includedSegs(segs, isDir) {
 		return false
 	}
 	ignored := false
 	for _, p := range f.patterns {
-		if p.Matches(rel, isDir) {
+		if p.matchesSegs(segs, isDir) {
 			ignored = !p.Neg
 		}
 	}
@@ -326,7 +347,7 @@ func (f *Filter) MayDescend(rel string) bool {
 
 // GateSkipPath applies the size and binary gates to a file path. Explicit
 // includes bypass both. Reads at most 512 bytes, and only when the binary
-// gate is active.
+// gate is active, and not for a binary remembered from an earlier pass.
 func (f *Filter) GateSkipPath(rel, path string, fp Fingerprint) (bool, string, error) {
 	if f.Included(rel, false) {
 		return false, "", nil
@@ -348,6 +369,7 @@ func (f *Filter) GateSkipPath(rel, path string, fp Fingerprint) (bool, string, e
 
 // isBinaryCached answers from binSeen when the file's size and mtime are
 // unchanged; otherwise it reads the file and remembers a binary verdict.
+// shortcut: trusts size+mtime like the unchanged-file check; verifyModified does not re-check skipped binaries.
 func (f *Filter) isBinaryCached(rel, path string, fp Fingerprint) (bool, error) {
 	f.binMu.Lock()
 	seen, ok := f.binSeen[rel]

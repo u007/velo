@@ -416,6 +416,11 @@ func TestSizeAndBinaryGates(t *testing.T) {
 	if got["bin.dat"] {
 		t.Error("binary file should be skipped when ignoreBinary=true")
 	}
+	// Skips are summarised in one line, not reported per file.
+	want := "skipped 2 files (binary 1, size 1)"
+	if len(res.Warnings) != 1 || res.Warnings[0] != want {
+		t.Errorf("warnings = %q, want [%q]", res.Warnings, want)
+	}
 }
 
 func TestUnchangedBinaryIsNotReopened(t *testing.T) {

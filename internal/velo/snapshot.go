@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -151,6 +152,14 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		warnMu.Unlock()
 		opts.Logf("%s", msg)
 	}
+	// Gate skips are counted, not logged per file: a big tree can skip
+	// hundreds of thousands of files on every pass.
+	skips := map[string]int{}
+	addSkip := func(reason string) {
+		warnMu.Lock()
+		skips[reason]++
+		warnMu.Unlock()
+	}
 
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -167,7 +176,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 				src := filepath.Join(opts.Config.Root, filepath.FromSlash(rel))
 				prevEnt, hadPrev := prevEntries[rel]
 				unlock := e.pathLock.lock(rel)
-				ent, err := e.storeEntry(src, rel, scanned[rel], prevEnt, hadPrev, opts.Filter, addWarn)
+				ent, err := e.storeEntry(src, rel, scanned[rel], prevEnt, hadPrev, opts.Filter, addWarn, addSkip)
 				unlock()
 				if err != nil {
 					addWarn("snapshot %s: %v", rel, err)
@@ -182,6 +191,24 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	}
 	close(jobs)
 	wg.Wait()
+
+	if len(skips) > 0 {
+		reasons := make([]string, 0, len(skips))
+		total := 0
+		for r, n := range skips {
+			reasons = append(reasons, fmt.Sprintf("%s %d", r, n))
+			total += n
+		}
+		sort.Strings(reasons)
+		addWarn("skipped %d files (%s)", total, strings.Join(reasons, ", "))
+	}
+	// Forget per-path state for files gone from the tree, on every pass.
+	live := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		live[p] = true
+	}
+	e.pathLock.purge(live)
+	opts.Filter.forgetBinaries(live)
 
 	entries := make([]Entry, 0, len(results))
 	seen := make(map[string]bool, len(results))
@@ -238,12 +265,6 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	if err := e.pruneLocked(opts.Config.Retention, newID); err != nil {
 		return res, err
 	}
-	live := make(map[string]bool, len(paths))
-	for _, p := range paths {
-		live[p] = true
-	}
-	e.pathLock.purge(live)
-	opts.Filter.forgetBinaries(live)
 	res.ID = newID
 	res.Created = true
 	return res, nil
@@ -251,7 +272,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 
 // storeEntry returns the manifest entry for one scanned file, sharing an
 // existing object when the content is already stored.
-func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev bool, filter *Filter, addWarn func(string, ...any)) (Entry, error) {
+func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev bool, filter *Filter, addWarn func(string, ...any), addSkip func(reason string)) (Entry, error) {
 	codec := e.Store.codecOrPlain()
 	unchanged := hadPrev && prev.Hash != "" && !prev.Skipped &&
 		prev.Size == fp.Size && prev.MtimeUnixNano == fp.MtimeUnixNano && prev.Mode == fp.Mode
@@ -275,14 +296,13 @@ func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev
 		return Entry{}, fmt.Errorf("gate check %s: %w", rel, err)
 	}
 	if skipped {
+		addSkip(reason)
 		if hadPrev && prev.Hash != "" {
 			ent := prev
 			ent.Path = rel
-			ent.Skipped = true
-			addWarn("%s skipped (%s); previous version carried forward", rel, reason)
+			ent.Skipped = true // previous version carried forward
 			return ent, nil
 		}
-		addWarn("%s skipped (%s)", rel, reason)
 		return Entry{}, nil
 	}
 

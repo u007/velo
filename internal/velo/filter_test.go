@@ -49,6 +49,12 @@ func TestPatternDirectoryMatching(t *testing.T) {
 	if p.Matches("node_modules", false) {
 		t.Error("dir-only pattern must not match a file")
 	}
+	if !p.Matches("web/node_modules/x.js", false) {
+		t.Error("should match a nested directory")
+	}
+	if p.Matches("web/node_modules", false) {
+		t.Error("dir-only pattern must not match a nested file")
+	}
 }
 
 func TestFilterDefaultsKeepEnv(t *testing.T) {
