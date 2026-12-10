@@ -45,10 +45,10 @@ to an rclone remote.
 | `restore <snap> [paths...] [--to DIR] [--overwrite]` | Copy files/folders back as real files. `--hash H --file F` restores one blob. `checkout` is an alias. |
 | `tag [name] [snap] [--message TEXT] [--delete]` | Create or list tags; delete with `--delete`. |
 | `prune` | Delete snapshots older than retention, clean dangling tags, collect objects. The latest is never pruned. |
-| `gc` | Delete unreferenced objects (refuses while a watch holds the store). |
+| `gc` | Delete unreferenced objects; waits for the current snapshot pass, so it runs alongside a watch. |
 | `verify [snap]` | Re-hash stored content; non-zero exit on corruption. |
 | `migrate` | Convert a legacy mirror store (format 1) to the object store. |
-| `push <remote>` / `pull <remote>` | Mirror the store to/from an rclone remote. |
+| `push <remote>` / `pull <remote>` `[--verify]` | Mirror the store to/from an rclone remote; `--verify` checks the copy. |
 | `hash <file>...` | Print the content identity and size of working files. |
 | `version`, `help` | Version and usage. |
 
@@ -76,6 +76,7 @@ Listings are always sorted newest first and paginated with `--skip`/`--limit`.
 | `--message TEXT` | — | `tag`: attach a message. |
 | `--delete` | off | `tag`: delete the named tag. |
 | `--rclone PATH` | `rclone` | `push`/`pull`: rclone binary. |
+| `--verify` | off | `push`/`pull`: run `rclone check --one-way` after sync. |
 | `--short` | off | Compact output. |
 | `--limit N` / `--skip N` | `50` / `0` | Pagination for `list`/`log`. |
 | `--overwrite` | off | Allow `restore` to replace a differing file. |
@@ -194,7 +195,11 @@ are themselves watched; redirect logs outside the root or ignore them.
 
 `veto push remote:path` and `veto pull remote:path` shell out to `rclone sync`
 and fail loudly when `rclone` is missing (or `--rclone` names a bad binary).
-Encrypted stores upload their ciphertext as-is.
+Encrypted stores upload their ciphertext as-is. Add `--verify` to run
+`rclone check --one-way` after the sync; any missing file, size or hash
+mismatch is a hard error. `.lock` and `.write.lock` are excluded because they
+carry no content. A snapshot written during the check can make it fail; re-run
+the command.
 
 ## EXIT STATUS
 
@@ -218,8 +223,11 @@ the live source is never hardlinked into the store.
   identical files are no-ops. In a TTY it prompts per file; outside a TTY it
   refuses.
 - Manifest and argument paths that are absolute or contain `..` are rejected.
-- `watch` holds an OS advisory lock (`flock` / `LockFileEx`), released
-  automatically if the process dies. `gc` and `prune` respect it.
+- `watch` holds a long-lived OS advisory lock (`flock` / `LockFileEx`),
+  released automatically if the process dies, so a second watch fails loudly.
+- Snapshot passes hold a short-lived `.write.lock` while mutating the store.
+  `gc` and `prune` take the same lock and wait for the current pass, so they
+  run alongside a watch instead of refusing.
 - Objects unreferenced by any manifest are collected only after a 10-minute
   grace window, protecting an in-flight snapshot.
 
@@ -265,6 +273,9 @@ veto restore "$(veto list --short --skip 1 --limit 1)" src --to /tmp/old-src
 # Convert an old mirror store, then mirror it off-machine
 veto migrate
 veto push remote:backups/veto
+
+# Mirror off-machine and prove the copy matches
+veto push remote:backups/veto --verify
 ```
 
 ## SEE ALSO

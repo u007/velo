@@ -15,14 +15,32 @@ type Lock struct {
 }
 
 // AcquireLock takes an exclusive, non-blocking flock on path.
-func AcquireLock(path string) (*Lock, error) {
+func AcquireLock(path string) (*Lock, error) { return acquireLock(path, true) }
+
+// AcquireLockWait takes an exclusive flock on path, blocking until it is free.
+func AcquireLockWait(path string) (*Lock, error) { return acquireLock(path, false) }
+
+func acquireLock(path string, nonBlocking bool) (*Lock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open lock %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	how := syscall.LOCK_EX
+	if nonBlocking {
+		how |= syscall.LOCK_NB
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), how)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("lock %s is held by another veto watch: %w", path, err)
+		if nonBlocking {
+			return nil, fmt.Errorf("lock %s is held by another veto process: %w", path, err)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return &Lock{f: f}, nil
 }

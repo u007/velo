@@ -14,12 +14,11 @@ are complete; these remain.
 - [ ] Real pty end-to-end test for the interactive restore prompt. The prompt
       parser and IO handling are unit-tested, and non-TTY refusal is covered;
       the `term.IsTerminal` gate itself is a library call with no automated test.
-- [ ] Online GC while a watch holds the store (today `gc` refuses; prune runs
-      its own GC inside snapshots with a grace window).
 - [ ] Windows CI run for the hardlink probe and EMLINK path (the EMLINK test is
       `!windows`).
-- [ ] rclone remote verification: optional post-push `veto verify` against the
-      remote (requires pulling metadata).
+- [ ] `tag` mutations do not take `.write.lock`; a concurrent prune cleaning
+      dangling tags can overwrite a tag write. Have tag writes take the same
+      lock.
 - [ ] Compression of large text objects before encryption (not requested).
 
 ## Decisions recorded

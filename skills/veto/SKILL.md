@@ -73,6 +73,7 @@ in a TTY veto prompts per file, outside a TTY it refuses.
 ```sh
 veto init . --encrypt                 # key defaults to ~/.config/veto/key
 veto push remote:backups/veto         # rclone sync store -> remote
+veto push remote:backups/veto --verify  # sync, then rclone check the copy
 veto pull remote:backups/veto         # rclone sync remote -> store
 ```
 
@@ -85,7 +86,7 @@ installed; veto fails loudly when it is missing.
 ```sh
 veto verify             # re-hash objects; non-zero exit on corruption
 veto prune              # drop expired snapshots, dangling tags, unreferenced objects
-veto gc                 # collect unreferenced objects (refuses while watch holds the lock)
+veto gc                 # collect unreferenced objects (safe alongside a watch)
 veto migrate            # convert a legacy mirror store (format 1)
 ```
 
@@ -120,7 +121,8 @@ CLI flags beat the file. `--include` beats ignores and the size/binary gates.
 - Treat `veto verify` non-zero as data loss and report it.
 - `prune` never deletes the latest snapshot, but it may delete tagged
   snapshots once expired.
-- Do not run `veto gc` while `veto watch` is running (it refuses by design).
+- `veto gc` and `veto prune` wait for the current snapshot pass, so they can
+  run alongside a watch.
 - Do not run two `veto watch` processes on the same store; the OS lock makes
   the second fail loudly.
 - On Linux watch-limit errors (ENOSPC/EMFILE), report the limit to raise

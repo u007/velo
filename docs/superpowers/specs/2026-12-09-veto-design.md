@@ -118,13 +118,17 @@ Restores copy; a differing existing file is refused without `--overwrite`
 (with a per-file TTY prompt via `x/term`; non-TTY refuses). Manifest and
 argument paths must be relative with no `..`. `prune` deletes expired
 manifests (never the latest), cleans dangling tags, then GCs objects older than
-a 10-minute grace window. `gc` requires the store lock, so it refuses while a
-watch holds it. `watch` holds an OS advisory lock released on crash.
+a 10-minute grace window. Snapshot passes hold a short-lived `.write.lock`
+while writing objects and the manifest; `gc` and `prune` take the same lock and
+wait for the pass, so they run while a watch is active. `watch` holds a
+long-lived OS advisory lock released on crash; a second watch fails loudly.
 
 ## 10. Remote
 
 `push`/`pull` shell out to `rclone sync`; a missing rclone or a failed sync is
-a hard error. Ciphertext objects upload unchanged.
+a hard error. Ciphertext objects upload unchanged. `--verify` runs
+`rclone check --one-way` after the sync, excluding the lock files; any
+mismatch is a hard error.
 
 ## 11. Acceptance
 

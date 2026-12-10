@@ -55,3 +55,14 @@ because snapshot scanning itself descends there. Without that exception a
 re-included file inside an ignored directory would never be seen by the
 watcher. All other ignored directories and everything under dest are never
 watched.
+
+## 2026-12-10: online GC and rclone verify
+
+- GC and prune take a short-lived `.write.lock` instead of the long-lived
+  `.lock`, and snapshot passes hold it for the mutation phase. Internal calls
+  use `gcLocked`/`pruneLocked`, so a pass never relocks itself (no deadlock).
+- CLI `gc`/`prune` block briefly on `.write.lock` rather than refusing, so
+  they run while `veto watch` is active. The 10-minute grace window stays as
+  extra protection.
+- `push`/`pull --verify` runs `rclone check --one-way` after sync, excluding
+  `.lock`/`.write.lock`; any mismatch exits non-zero.

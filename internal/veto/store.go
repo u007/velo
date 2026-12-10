@@ -105,6 +105,10 @@ func (s *Store) TagsPath() string     { return filepath.Join(s.Dir, "tags.json")
 func (s *Store) LastPath() string     { return filepath.Join(s.Dir, "LAST") }
 func (s *Store) LockPath() string     { return filepath.Join(s.Dir, ".lock") }
 
+// WriteLockPath guards store mutations. Snapshot passes hold it while writing
+// objects and the manifest; gc and prune take it so they never overlap a pass.
+func (s *Store) WriteLockPath() string { return filepath.Join(s.Dir, ".write.lock") }
+
 func (s *Store) SnapshotPath(id string) string { return filepath.Join(s.SnapshotsDir(), id) }
 func (s *Store) MetaPath(id string) string     { return filepath.Join(s.MetaDir(), id+".json") }
 func (s *Store) FileIn(id, rel string) string {

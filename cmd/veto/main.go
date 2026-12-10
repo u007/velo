@@ -73,6 +73,7 @@ Global flags:
   --message TEXT       tag: attach a message
   --delete             tag: delete the named tag
   --rclone PATH        push/pull: rclone binary (default rclone)
+  --verify             push/pull: run rclone check after sync
   --                End flag parsing; later args are paths
 
 See README.md for the full manual.
@@ -119,7 +120,7 @@ var multiFlags = map[string]bool{"root": true, "ignore": true, "include": true}
 
 var boolFlags = map[string]bool{
 	"short": true, "oneline": true, "name-status": true, "overwrite": true,
-	"ignore-binary": true, "verify-modified": true, "encrypt": true, "delete": true,
+	"ignore-binary": true, "verify-modified": true, "encrypt": true, "delete": true, "verify": true,
 	"help": true, "h": true,
 }
 
@@ -1170,11 +1171,8 @@ func cmdGC(p *parsed) error {
 	if err := s.store.Open(); err != nil {
 		return err
 	}
-	lock, err := veto.AcquireLock(s.store.LockPath())
-	if err != nil {
-		return fmt.Errorf("cannot gc while a watch holds the store: %w", err)
-	}
-	defer lock.Release()
+	// GC waits for the current snapshot pass (short-lived write lease) rather
+	// than refusing while a watch runs.
 	removed, err := s.engine.GC(10 * time.Minute)
 	if err != nil {
 		return err
@@ -1274,14 +1272,34 @@ func remoteSync(p *parsed, push bool) error {
 	if !push {
 		src, dst = remote, s.cfg.DestAbs
 	}
-	cmd := exec.Command(path, "sync", src, dst)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := runRclone(path, os.Stdout, os.Stderr, "sync", src, dst); err != nil {
 		return fmt.Errorf("rclone sync %s -> %s: %w", src, dst, err)
 	}
 	fmt.Printf("%s %s -> %s\n", map[bool]string{true: "pushed", false: "pulled"}[push], src, dst)
+	if p.bools["verify"] {
+		if err := rcloneCheck(path, src, dst, os.Stdout, os.Stderr); err != nil {
+			return err
+		}
+		fmt.Printf("verified %s\n", dst)
+	}
 	return nil
+}
+
+// rcloneCheck compares source and destination after a sync. The store's lock
+// files carry no content and may be created at any time, so they are ignored.
+func rcloneCheck(bin, src, dst string, stdout, stderr io.Writer) error {
+	if err := runRclone(bin, stdout, stderr, "check", "--one-way", "--exclude", ".lock", "--exclude", ".write.lock", src, dst); err != nil {
+		return fmt.Errorf("rclone check %s -> %s failed: %w", src, dst, err)
+	}
+	return nil
+}
+
+// runRclone is the single spawn path for rclone; callers shape the error.
+func runRclone(bin string, stdout, stderr io.Writer, args ...string) error {
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
 }
 
 func cmdHash(p *parsed) error {

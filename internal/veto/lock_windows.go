@@ -16,15 +16,27 @@ type Lock struct {
 }
 
 // AcquireLock takes an exclusive, non-blocking lock on path.
-func AcquireLock(path string) (*Lock, error) {
+func AcquireLock(path string) (*Lock, error) { return acquireLock(path, true) }
+
+// AcquireLockWait takes an exclusive lock on path, blocking until it is free.
+func AcquireLockWait(path string) (*Lock, error) { return acquireLock(path, false) }
+
+func acquireLock(path string, nonBlocking bool) (*Lock, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open lock %s: %w", path, err)
 	}
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK)
+	if nonBlocking {
+		flags |= windows.LOCKFILE_FAIL_IMMEDIATELY
+	}
 	ol := &windows.Overlapped{}
-	if err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol); err != nil {
+	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, ol); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("lock %s is held by another veto watch: %w", path, err)
+		if nonBlocking {
+			return nil, fmt.Errorf("lock %s is held by another veto process: %w", path, err)
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return &Lock{f: f}, nil
 }

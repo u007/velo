@@ -133,6 +133,14 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		return res, err
 	}
 
+	// Hold the write lease for the whole mutation phase: object writes, the
+	// manifest, and the inline prune/gc. A concurrent gc waits here briefly.
+	writeLock, err := AcquireLockWait(e.Store.WriteLockPath())
+	if err != nil {
+		return res, err
+	}
+	defer writeLock.Release()
+
 	paths := sortedPaths(scanned)
 	results := make([]Entry, len(paths))
 	var warnMu sync.Mutex
@@ -227,7 +235,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	if err := e.Store.SetLastID(newID); err != nil {
 		return res, err
 	}
-	if err := e.Prune(opts.Config.Retention, newID); err != nil {
+	if err := e.pruneLocked(opts.Config.Retention, newID); err != nil {
 		return res, err
 	}
 	live := make(map[string]bool, len(paths))
@@ -398,8 +406,17 @@ var errSourceChanged = errors.New("source changed during copy")
 
 // Prune deletes manifests older than retention (never the latest), removes
 // tags pointing at deleted snapshots, then collects unreferenced objects.
-// retention == 0 keeps everything.
+// retention == 0 keeps everything. It waits for any in-flight snapshot pass.
 func (e *Engine) Prune(retention time.Duration, keepID string) error {
+	lock, err := AcquireLockWait(e.Store.WriteLockPath())
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return e.pruneLocked(retention, keepID)
+}
+
+func (e *Engine) pruneLocked(retention time.Duration, keepID string) error {
 	if retention == 0 {
 		return nil
 	}
@@ -434,7 +451,7 @@ func (e *Engine) Prune(retention time.Duration, keepID string) error {
 	if err := e.cleanDanglingTags(); err != nil {
 		return err
 	}
-	_, err = e.GC(gcGrace)
+	_, err = e.gcLocked(gcGrace)
 	return err
 }
 
@@ -464,8 +481,18 @@ func (e *Engine) cleanDanglingTags() error {
 	return e.Store.WriteTags(tags)
 }
 
-// GC removes objects no manifest references, older than grace.
+// GC removes objects no manifest references, older than grace. It waits for
+// an in-flight snapshot pass, so it is safe to run while a watch is active.
 func (e *Engine) GC(grace time.Duration) (int, error) {
+	lock, err := AcquireLockWait(e.Store.WriteLockPath())
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Release()
+	return e.gcLocked(grace)
+}
+
+func (e *Engine) gcLocked(grace time.Duration) (int, error) {
 	refs, err := e.referencedHashes()
 	if err != nil {
 		return 0, err
