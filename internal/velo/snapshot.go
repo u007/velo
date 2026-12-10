@@ -149,7 +149,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		warnMu.Lock()
 		res.Warnings = append(res.Warnings, msg)
 		warnMu.Unlock()
-		opts.Logf("velo: %s", msg)
+		opts.Logf("%s", msg)
 	}
 
 	jobs := make(chan int)
@@ -633,7 +633,7 @@ func (e *Engine) Migrate(logf func(string, ...any)) ([]string, error) {
 			if err := e.Store.link(src, tmp); err != nil {
 				if isLinkLimit(err) {
 					warnings = append(warnings, fmt.Sprintf("link limit on %s; copied fresh", ent.Path))
-					logf("velo: link limit on %s; copied fresh", ent.Path)
+					logf("link limit on %s; copied fresh", ent.Path)
 				}
 				if copyErr := copyFileStream(src, tmp); copyErr != nil {
 					return warnings, fmt.Errorf("migrate %s: %w", ent.Path, copyErr)
