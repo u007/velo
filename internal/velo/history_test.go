@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"encoding/json"
@@ -94,10 +94,10 @@ func TestLogSinceAndPath(t *testing.T) {
 
 func TestTagsAndPruneCleanup(t *testing.T) {
 	f := newFixture(t)
-	// Keep the first snapshot inside the default 7d retention so it survives
+	// Keep the first snapshot inside the default 1d retention so it survives
 	// the second snapshot's automatic prune.
 	f.write(t, "a.txt", "old\n")
-	old := f.snapshot(t, time.Now().Add(-2*24*time.Hour))
+	old := f.snapshot(t, time.Now().Add(-1*time.Hour))
 	f.write(t, "a.txt", "new content\n")
 	recent := f.snapshot(t, time.Now())
 
@@ -111,7 +111,7 @@ func TestTagsAndPruneCleanup(t *testing.T) {
 	if tags["v1"].Snapshot != old.ID || tags["v1"].Message != "first" {
 		t.Fatalf("tags = %+v", tags)
 	}
-	if err := f.engine.Prune(24*time.Hour, recent.ID); err != nil {
+	if err := f.engine.Prune(30*time.Minute, recent.ID); err != nil {
 		t.Fatal(err)
 	}
 	tags, err = f.store.ReadTags()
@@ -159,7 +159,7 @@ func TestUnifiedDiff(t *testing.T) {
 func TestConfigNewKeys(t *testing.T) {
 	root := t.TempDir()
 	conf := filepath.Join(root, ConfigFileName)
-	content := "watchMode = fsnotify\nverifyModified = true\nencrypt = true\nkey = /tmp/veto-test-key\n"
+	content := "watchMode = fsnotify\nverifyModified = true\nencrypt = true\nkey = /tmp/velo-test-key\n"
 	if err := os.WriteFile(conf, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}

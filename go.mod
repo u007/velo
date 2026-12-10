@@ -1,4 +1,4 @@
-module veto
+module velo
 
 go 1.27
 

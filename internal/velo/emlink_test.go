@@ -1,6 +1,6 @@
 //go:build !windows
 
-package veto
+package velo
 
 import (
 	"os"
@@ -14,7 +14,7 @@ import (
 // the injectable Store.link function and checks the fresh-copy path.
 func TestMigrateLegacyStoreWithLinkLimit(t *testing.T) {
 	root := t.TempDir()
-	dest := filepath.Join(root, ".veto")
+	dest := filepath.Join(root, ".velo")
 	id := "20260101T000000.000Z"
 	snap := filepath.Join(dest, "snapshots", id)
 	if err := os.MkdirAll(snap, 0o755); err != nil {

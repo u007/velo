@@ -20,15 +20,15 @@ Scope answers, recorded verbatim as selected:
 - **Multi-root:** keep one store per root (no shared-dest namespacing).
 - **Prune vs tags:** retention wins — tagged snapshots are pruned when
   expired, and dangling tags are cleaned.
-- **Config files:** ignore `.vetoignore` only; `.vetoconf.conf` stays
+- **Config files:** ignore `.veloignore` only; `.veloconf.conf` stays
   snapshotted.
 - **Store:** go straight to content-addressed objects (format 2); keep a
-  `veto migrate` path from the v1 mirror layout, and read v1 stores.
+  `velo migrate` path from the v1 mirror layout, and read v1 stores.
 - **Encryption:** AES-CTR + HMAC-SHA256 (encrypt-then-MAC), deterministic
   per-object key/IV derived from the identity hash so CAS dedup still works;
   key file lives **outside** the store. Deterministic encryption leaks
   equality of identical files — documented trade-off for dedup.
-- **Remote:** shell out to `rclone` for `veto push` / `veto pull`; fail
+- **Remote:** shell out to `rclone` for `velo push` / `velo pull`; fail
   loudly if `rclone` is missing.
 
 ### fsnotify rules (approved 2026-12-10, applied in t24)
@@ -62,7 +62,7 @@ watched.
   `.lock`, and snapshot passes hold it for the mutation phase. Internal calls
   use `gcLocked`/`pruneLocked`, so a pass never relocks itself (no deadlock).
 - CLI `gc`/`prune` block briefly on `.write.lock` rather than refusing, so
-  they run while `veto watch` is active. The 10-minute grace window stays as
+  they run while `velo watch` is active. The 10-minute grace window stays as
   extra protection.
 - `push`/`pull --verify` runs `rclone check --one-way` after sync, excluding
   `.lock`/`.write.lock`; any mismatch exits non-zero.

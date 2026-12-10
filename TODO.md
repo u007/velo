@@ -1,9 +1,9 @@
-# TODO — veto future work
+# TODO — velo future work
 
 Deferred work, tracked per project rules. v1 and the 2026-12-10 feature pass
 are complete; these remain.
 
-- [ ] Encryption key rotation: `veto rekey` to re-encrypt objects under a new
+- [ ] Encryption key rotation: `velo rekey` to re-encrypt objects under a new
       master key, with a resumable record of progress.
 - [ ] Optional non-deterministic encryption mode (random IV per object) for
       users who prefer no equality leak over CAS dedup. Would need a separate
@@ -30,7 +30,7 @@ are complete; these remain.
   crash-safely (temp + rename); the dest is probe-checked for hardlink support.
   On the EMLINK hardlink-count limit, migration copies fresh with a warning.
 - 2026-12-10: store format 2 is content-addressed (objects + manifests).
-  Format 1 mirror stores remain readable and convert via `veto migrate`.
+  Format 1 mirror stores remain readable and convert via `velo migrate`.
 - 2026-12-10: encryption is deterministic (keyed IV derived from the identity)
   so CAS dedup survives; equality of identical files leaks by design.
 - 2026-12-10: retention wins over tags; dangling tags are cleaned on prune.
@@ -39,4 +39,4 @@ are complete; these remain.
 - 2026-12-10: fsnotify is strict (no poll fallback) and events trigger a full
   scan; polling remains the default on every platform.
 - 2026-12-10: multi-root keeps one store per root (no shared-dest namespacing).
-- 2026-12-10: `.vetoignore` is never snapshotted; `.vetoconf.conf` is.
+- 2026-12-10: `.veloignore` is never snapshotted; `.veloconf.conf` is.

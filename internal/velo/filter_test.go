@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"os"
@@ -54,7 +54,7 @@ func TestPatternDirectoryMatching(t *testing.T) {
 func TestFilterDefaultsKeepEnv(t *testing.T) {
 	root := t.TempDir()
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	f, err := BuildFilter(root, cfg.DestAbs, cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestFilterDefaultsKeepEnv(t *testing.T) {
 func TestFilterLastMatchWins(t *testing.T) {
 	root := t.TempDir()
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	f, err := BuildFilter(root, cfg.DestAbs, cfg, []string{"!*.log"}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestFilterLastMatchWins(t *testing.T) {
 func TestFilterIncludeBeatsIgnoreAndGates(t *testing.T) {
 	root := t.TempDir()
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	f, err := BuildFilter(root, cfg.DestAbs, cfg, []string{"dist/"}, []string{"dist/keep.txt"})
 	if err != nil {
 		t.Fatal(err)
@@ -121,20 +121,20 @@ func TestFilterIncludeBeatsIgnoreAndGates(t *testing.T) {
 
 func TestFilterNeverIncludesDest(t *testing.T) {
 	root := t.TempDir()
-	dest := filepath.Join(root, ".veto")
+	dest := filepath.Join(root, ".velo")
 	cfg := DefaultConfig(root)
 	cfg.DestAbs = dest
-	f, err := BuildFilter(root, dest, cfg, nil, []string{".veto/**", ".veto"})
+	f, err := BuildFilter(root, dest, cfg, nil, []string{".velo/**", ".velo"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !f.Ignored(".veto", true) {
+	if !f.Ignored(".velo", true) {
 		t.Error("the store directory itself must always be ignored")
 	}
-	if !f.Ignored(".veto/snapshots/x/file", false) {
+	if !f.Ignored(".velo/snapshots/x/file", false) {
 		t.Error("files inside the store must always be ignored")
 	}
-	if f.Included(".veto/snapshots/x/file", false) {
+	if f.Included(".velo/snapshots/x/file", false) {
 		t.Error("an include must never bring back the store")
 	}
 }

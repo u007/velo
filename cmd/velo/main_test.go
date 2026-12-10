@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"velo/skills"
 )
 
 func TestParseYes(t *testing.T) {
@@ -125,5 +127,51 @@ func TestRcloneCheckFailureIsLoud(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "rclone check /local -> remote:b failed") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestInstallSkillWritesEmbeddedSkill(t *testing.T) {
+	home := t.TempDir()
+	path, err := installSkill(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".claude", "skills", "velo", "SKILL.md"); path != want {
+		t.Fatalf("path = %s, want %s", path, want)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, skills.Velo) || !bytes.HasPrefix(got, []byte("---\nname: velo")) {
+		t.Errorf("installed skill does not match the embedded velo skill")
+	}
+}
+
+func TestAddStoreToGitignore(t *testing.T) {
+	root := t.TempDir()
+	gi := filepath.Join(root, ".gitignore")
+	if err := os.WriteFile(gi, []byte("node_modules"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, ".velo")
+	for i := 0; i < 2; i++ {
+		if _, err := addStoreToGitignore(root, dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(gi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "node_modules\n/.velo/\n" {
+		t.Errorf(".gitignore = %q", got)
+	}
+	// A store outside the root leaves .gitignore alone.
+	if _, err := addStoreToGitignore(root, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(gi); !bytes.Equal(again, got) {
+		t.Errorf("outside store changed .gitignore to %q", again)
 	}
 }

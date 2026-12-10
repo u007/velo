@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"errors"

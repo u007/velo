@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"bytes"
@@ -164,8 +164,8 @@ var defaultIgnorePatterns = []string{
 	"__pycache__/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/", ".venv/", "venv/",
 	// generic caches / coverage
 	".cache/", "coverage/", ".nyc_output/",
-	// veto's own ignore list is tool config, never user data
-	".vetoignore",
+	// velo's own ignore list is tool config, never user data
+	".veloignore",
 	// OS junk
 	".DS_Store", "Thumbs.db", "desktop.ini",
 	// bytecode / temp files
@@ -173,7 +173,7 @@ var defaultIgnorePatterns = []string{
 }
 
 // Filter decides what the scanner includes. Evaluation order: built-in
-// defaults, then .vetoignore, then config ignore, then CLI ignore;
+// defaults, then .veloignore, then config ignore, then CLI ignore;
 // last matching pattern wins. Explicit includes always win.
 type Filter struct {
 	patterns []*Pattern
@@ -237,12 +237,12 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 }
 
 func readIgnoreFile(rootAbs string) ([]string, error) {
-	data, err := os.ReadFile(filepath.Join(rootAbs, ".vetoignore"))
+	data, err := os.ReadFile(filepath.Join(rootAbs, ".veloignore"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read .vetoignore: %w", err)
+		return nil, fmt.Errorf("read .veloignore: %w", err)
 	}
 	var out []string
 	for _, line := range strings.Split(string(data), "\n") {

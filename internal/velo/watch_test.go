@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"errors"
@@ -17,13 +17,13 @@ import (
 // ignored directories and the store, both at startup and for new directories.
 func TestWatchTreeSkipsIgnoredAndDest(t *testing.T) {
 	root := t.TempDir()
-	for _, dir := range []string{"src", "node_modules/pkg", ".veto/snapshots/x", "__pycache__"} {
+	for _, dir := range []string{"src", "node_modules/pkg", ".velo/snapshots/x", "__pycache__"} {
 		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	filter, err := BuildFilter(root, cfg.DestAbs, cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -49,12 +49,12 @@ func TestWatchTreeSkipsIgnoredAndDest(t *testing.T) {
 	if _, ok := watched[filepath.Join(root, "__pycache__")]; ok {
 		t.Error("__pycache__ must not be watched")
 	}
-	if _, ok := watched[filepath.Join(root, ".veto")]; ok {
+	if _, ok := watched[filepath.Join(root, ".velo")]; ok {
 		t.Error("dest must not be watched")
 	}
 
 	// New directories created after startup: same rules must hold.
-	newDirs := []string{"node_modules/newpkg", ".veto/late", "late-src"}
+	newDirs := []string{"node_modules/newpkg", ".velo/late", "late-src"}
 	for _, dir := range newDirs {
 		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o755); err != nil {
 			t.Fatal(err)
@@ -63,7 +63,7 @@ func TestWatchTreeSkipsIgnoredAndDest(t *testing.T) {
 	if err := addWatchTreeFor(w, root, "node_modules/newpkg", filter, 0, watched); err != nil {
 		t.Fatal(err)
 	}
-	if err := addWatchTreeFor(w, root, ".veto/late", filter, 0, watched); err != nil {
+	if err := addWatchTreeFor(w, root, ".velo/late", filter, 0, watched); err != nil {
 		t.Fatal(err)
 	}
 	if err := addWatchTreeFor(w, root, "late-src", filter, 0, watched); err != nil {
@@ -72,7 +72,7 @@ func TestWatchTreeSkipsIgnoredAndDest(t *testing.T) {
 	if _, ok := watched[filepath.Join(root, "node_modules", "newpkg")]; ok {
 		t.Error("a new dir under an ignored dir must not be watched")
 	}
-	if _, ok := watched[filepath.Join(root, ".veto", "late")]; ok {
+	if _, ok := watched[filepath.Join(root, ".velo", "late")]; ok {
 		t.Error("a new dir under dest must not be watched")
 	}
 	if _, ok := watched[filepath.Join(root, "late-src")]; !ok {
@@ -98,7 +98,7 @@ func TestWatchMultiUsesOneWatcher(t *testing.T) {
 		t.Helper()
 		root := t.TempDir()
 		cfg := DefaultConfig(root)
-		cfg.DestAbs = filepath.Join(root, ".veto")
+		cfg.DestAbs = filepath.Join(root, ".velo")
 		cfg.WatchMode = "fsnotify"
 		cfg.Interval = time.Hour
 		filter, err := BuildFilter(root, cfg.DestAbs, cfg, nil, nil)

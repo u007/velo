@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -16,24 +17,25 @@ import (
 
 	"golang.org/x/term"
 
-	"veto/internal/veto"
+	"velo/internal/velo"
+	"velo/skills"
 )
 
 var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "veto: %v\n", err)
+		fmt.Fprintf(os.Stderr, "velo: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-const usage = `veto — content-addressed directory versioning
+const usage = `velo — content-addressed directory versioning
 
-Usage: veto <command> [flags] [paths...]
+Usage: velo <command> [flags] [paths...]
 
 Commands:
-  init      Create the store and .vetoconf.conf template
+  init      Create the store and .veloconf.conf template
   watch     Poll or fsnotify-watch the directory (default)
   once      Take one snapshot now (no change -> no snapshot)
   status    Show pending changes vs the latest snapshot
@@ -51,15 +53,17 @@ Commands:
   push      Mirror the store to an rclone remote
   pull      Mirror the store from an rclone remote
   hash      Print the SHA-256 of a working file
+  gitignore Add the store directory to the root's .gitignore
+  install-skill  Install the velo skill into ~/.claude/skills/velo
   version   Print the version
   help      Print this help
 
 Global flags:
-  --config PATH        Config file (default <root>/.vetoconf.conf)
+  --config PATH        Config file (default <root>/.veloconf.conf)
   --root DIR           Watched root (default .)
   --interval DUR       Poll interval (default 12s)
-  --dest DIR           Backup destination (default <root>/.veto)
-  --retention DUR      Keep snapshots this long (default 7d, 0 = forever)
+  --dest DIR           Backup destination (default <root>/.velo)
+  --retention DUR      Keep snapshots this long (default 1d, 0 = forever)
   --workers N          Concurrent copy workers (default 20)
   --max-size SIZE      Skip files bigger than this (default 20MB, 0 = unlimited)
   --ignore PATTERN     Extra ignore pattern (repeatable)
@@ -152,7 +156,7 @@ func parseArgs(args []string) (*parsed, error) {
 			continue
 		}
 		if valueFlags[name] && hasInline && boolFlags[name] {
-			b, err := veto.ParseBool(inline)
+			b, err := velo.ParseBool(inline)
 			if err != nil {
 				return nil, fmt.Errorf("--%s: %w", name, err)
 			}
@@ -177,7 +181,7 @@ func parseArgs(args []string) (*parsed, error) {
 		}
 		if boolFlags[name] {
 			if hasInline {
-				b, err := veto.ParseBool(inline)
+				b, err := velo.ParseBool(inline)
 				if err != nil {
 					return nil, fmt.Errorf("--%s: %w", name, err)
 				}
@@ -187,7 +191,7 @@ func parseArgs(args []string) (*parsed, error) {
 			}
 			continue
 		}
-		return nil, fmt.Errorf("unknown flag %q (run 'veto help')", arg)
+		return nil, fmt.Errorf("unknown flag %q (run 'velo help')", arg)
 	}
 	return p, nil
 }
@@ -199,7 +203,7 @@ func run(args []string) error {
 	// Handle the top-level informational forms before any command defaulting.
 	switch args[0] {
 	case "version", "-v", "--version":
-		fmt.Printf("veto %s\n", version)
+		fmt.Printf("velo %s\n", version)
 		return nil
 	case "help", "-h", "--help":
 		fmt.Print(usage)
@@ -222,7 +226,7 @@ func run(args []string) error {
 		fmt.Print(usage)
 		return nil
 	case "version", "-v", "--version":
-		fmt.Printf("veto %s\n", version)
+		fmt.Printf("velo %s\n", version)
 		return nil
 	case "init":
 		return cmdInit(p)
@@ -260,9 +264,97 @@ func run(args []string) error {
 		return cmdPull(p)
 	case "hash":
 		return cmdHash(p)
+	case "gitignore":
+		return cmdGitignore(p)
+	case "install-skill":
+		return cmdInstallSkill()
 	default:
-		return fmt.Errorf("unknown command %q (run 'veto help')", cmd)
+		return fmt.Errorf("unknown command %q (run 'velo help')", cmd)
 	}
+}
+
+// cmdGitignore adds each root's store directory to <root>/.gitignore.
+func cmdGitignore(p *parsed) error {
+	roots, err := rootsFrom(p)
+	if err != nil {
+		return err
+	}
+	for _, root := range roots {
+		cfg, err := velo.LoadConfig(root, overridesFrom(p))
+		if err != nil {
+			return err
+		}
+		msg, err := addStoreToGitignore(root, cfg.DestAbs)
+		if err != nil {
+			return err
+		}
+		fmt.Println(msg)
+	}
+	return nil
+}
+
+// addStoreToGitignore appends "/<dest>/" to <root>/.gitignore unless the
+// store lives outside root or an equivalent line is already present.
+func addStoreToGitignore(root, dest string) (string, error) {
+	rel, err := filepath.Rel(root, dest)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Sprintf("store %s is outside %s; nothing to ignore", dest, root), nil
+	}
+	rel = filepath.ToSlash(rel)
+	entry := "/" + rel + "/"
+	path := filepath.Join(root, ".gitignore")
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("gitignore: read %s: %w", path, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.Trim(strings.TrimSpace(line), "/") == rel {
+			return fmt.Sprintf("%s already ignores %s", path, rel), nil
+		}
+	}
+	add := entry + "\n"
+	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
+		add = "\n" + add
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("gitignore: open %s: %w", path, err)
+	}
+	if _, err := f.WriteString(add); err != nil {
+		f.Close()
+		return "", fmt.Errorf("gitignore: write %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("gitignore: close %s: %w", path, err)
+	}
+	return fmt.Sprintf("added %s to %s", entry, path), nil
+}
+
+// cmdInstallSkill writes the embedded skill into the user's global Claude
+// skills folder, replacing any older copy.
+func cmdInstallSkill() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("install-skill: find home directory: %w", err)
+	}
+	path, err := installSkill(home)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("installed velo skill to %s\n", path)
+	return nil
+}
+
+func installSkill(home string) (string, error) {
+	dir := filepath.Join(home, ".claude", "skills", "velo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("install-skill: create %s: %w", dir, err)
+	}
+	path := filepath.Join(dir, "SKILL.md")
+	if err := os.WriteFile(path, skills.Velo, 0o644); err != nil {
+		return "", fmt.Errorf("install-skill: write %s: %w", path, err)
+	}
+	return path, nil
 }
 
 func rootsFrom(p *parsed) ([]string, error) {
@@ -311,8 +403,8 @@ func singleRoot(p *parsed) (string, error) {
 	return abs, nil
 }
 
-func overridesFrom(p *parsed) veto.Overrides {
-	ov := veto.Overrides{
+func overridesFrom(p *parsed) velo.Overrides {
+	ov := velo.Overrides{
 		Interval:   p.value("interval"),
 		Dest:       p.value("dest"),
 		Retention:  p.value("retention"),
@@ -342,32 +434,32 @@ func overridesFrom(p *parsed) veto.Overrides {
 }
 
 type rootSetup struct {
-	cfg    veto.Config
-	filter *veto.Filter
-	store  *veto.Store
-	engine *veto.Engine
+	cfg    velo.Config
+	filter *velo.Filter
+	store  *velo.Store
+	engine *velo.Engine
 }
 
 func defaultKeyPath() string {
 	if dir, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(dir, "veto", "key")
+		return filepath.Join(dir, "velo", "key")
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "veto", "key")
+	return filepath.Join(home, ".config", "velo", "key")
 }
 
 func setupRoot(root string, p *parsed) (*rootSetup, error) {
-	cfg, err := veto.LoadConfig(root, overridesFrom(p))
+	cfg, err := velo.LoadConfig(root, overridesFrom(p))
 	if err != nil {
 		return nil, err
 	}
 	encrypted := cfg.Encrypt
-	if fi, exists, err := veto.ReadFormat(cfg.DestAbs); err != nil {
+	if fi, exists, err := velo.ReadFormat(cfg.DestAbs); err != nil {
 		return nil, err
 	} else if exists {
 		encrypted = fi.Encrypted
 	}
-	codec := veto.PlainCodec()
+	codec := velo.PlainCodec()
 	if encrypted {
 		keyPath := cfg.KeyFile
 		if keyPath == "" {
@@ -376,38 +468,38 @@ func setupRoot(root string, p *parsed) (*rootSetup, error) {
 		if rel, err := filepath.Rel(cfg.DestAbs, keyPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("encryption key %s must live outside the store %s", keyPath, cfg.DestAbs)
 		}
-		key, err := veto.LoadOrCreateKey(keyPath)
+		key, err := velo.LoadOrCreateKey(keyPath)
 		if err != nil {
 			return nil, err
 		}
-		codec, err = veto.NewCodec(key, true)
+		codec, err = velo.NewCodec(key, true)
 		if err != nil {
 			return nil, err
 		}
 		cfg.KeyFile = keyPath
 	}
-	filter, err := veto.BuildFilter(root, cfg.DestAbs, cfg, p.multi["ignore"], p.multi["include"])
+	filter, err := velo.BuildFilter(root, cfg.DestAbs, cfg, p.multi["ignore"], p.multi["include"])
 	if err != nil {
 		return nil, err
 	}
-	store := veto.NewStore(root, cfg.DestAbs)
+	store := velo.NewStore(root, cfg.DestAbs)
 	store.SetCodec(codec)
-	return &rootSetup{cfg: cfg, filter: filter, store: store, engine: veto.NewEngine(store)}, nil
+	return &rootSetup{cfg: cfg, filter: filter, store: store, engine: velo.NewEngine(store)}, nil
 }
 
-const confTemplate = `# veto configuration for this directory.
+const confTemplate = `# velo configuration for this directory.
 # Precedence: built-in defaults < this file < CLI flags.
 # Durations accept Go units plus d (days) and w (weeks): 12s, 30m, 7d.
 interval = 12s
-# dest = .veto
-# retention = 7d
+# dest = .velo
+# retention = 1d
 # workers = 20
 # maxSize = 20MB
 # ignoreBinary = true
 # verifyModified = false
 # watchMode = poll
 # encrypt = false
-# key = ~/.config/veto/key
+# key = ~/.config/velo/key
 # ignore = node_modules/,__pycache__,*.log
 # include = .env,.env.*
 `
@@ -425,7 +517,10 @@ func cmdInit(p *parsed) error {
 		if err := setup.store.Ensure(); err != nil {
 			return err
 		}
-		confPath := filepath.Join(root, veto.ConfigFileName)
+		if err := setup.store.Restrict(); err != nil {
+			return err
+		}
+		confPath := filepath.Join(root, velo.ConfigFileName)
 		if _, err := os.Stat(confPath); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(confPath, []byte(confTemplate), 0o644); err != nil {
 				return fmt.Errorf("write %s: %w", confPath, err)
@@ -442,13 +537,13 @@ func cmdWatch(p *parsed) error {
 	if err != nil {
 		return err
 	}
-	targets := make([]veto.WatchTarget, 0, len(roots))
+	targets := make([]velo.WatchTarget, 0, len(roots))
 	for _, root := range roots {
 		s, err := setupRoot(root, p)
 		if err != nil {
 			return err
 		}
-		targets = append(targets, veto.WatchTarget{Engine: s.engine, Config: s.cfg, Filter: s.filter})
+		targets = append(targets, velo.WatchTarget{Engine: s.engine, Config: s.cfg, Filter: s.filter})
 		fmt.Printf("watching %s (dest %s, mode %s, interval %s, retention %s)\n",
 			s.cfg.Root, s.cfg.DestAbs, s.cfg.WatchMode, s.cfg.Interval, s.cfg.Retention)
 	}
@@ -462,7 +557,7 @@ func cmdWatch(p *parsed) error {
 	logf := func(format string, args ...any) {
 		fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 	}
-	return veto.WatchMulti(targets, stop, logf)
+	return velo.WatchMulti(targets, stop, logf)
 }
 
 func cmdOnce(p *parsed) error {
@@ -475,10 +570,10 @@ func cmdOnce(p *parsed) error {
 		if err != nil {
 			return err
 		}
-		res, err := s.engine.Snapshot(veto.SnapshotOptions{
+		res, err := s.engine.Snapshot(velo.SnapshotOptions{
 			Config: s.cfg,
 			Filter: s.filter,
-			Logf:   func(format string, args ...any) { fmt.Printf("veto: "+format+"\n", args...) },
+			Logf:   func(format string, args ...any) { fmt.Printf("velo: "+format+"\n", args...) },
 		})
 		if err != nil {
 			return err
@@ -509,7 +604,7 @@ func cmdStatus(p *parsed) error {
 		if err != nil {
 			return err
 		}
-		entries, err := veto.StatusSummary(s.cfg, s.filter, s.store)
+		entries, err := velo.StatusSummary(s.cfg, s.filter, s.store)
 		if err != nil {
 			return err
 		}
@@ -521,7 +616,7 @@ func cmdStatus(p *parsed) error {
 			}
 		}
 		w := bufio.NewWriter(os.Stdout)
-		if err := veto.FormatNameStatus(entries, w); err != nil {
+		if err := velo.FormatNameStatus(entries, w); err != nil {
 			return err
 		}
 		if err := w.Flush(); err != nil {
@@ -592,7 +687,7 @@ func cmdLog(p *parsed) error {
 	}
 	var since time.Duration
 	if v := p.value("since"); v != "" {
-		since, err = veto.ParseDuration(v)
+		since, err = velo.ParseDuration(v)
 		if err != nil {
 			return fmt.Errorf("invalid --since %q: %w", v, err)
 		}
@@ -614,13 +709,13 @@ func cmdLog(p *parsed) error {
 		}
 		switch {
 		case p.bools["short"] || p.bools["name-status"]:
-			if err := veto.FormatNameStatus(veto.ChangeEntriesRenamed(info.Meta, renames), w); err != nil {
+			if err := velo.FormatNameStatus(velo.ChangeEntriesRenamed(info.Meta, renames), w); err != nil {
 				return err
 			}
 		case p.bools["oneline"]:
-			fmt.Fprintln(w, veto.FormatLogOneline(info.Meta, info.Tags))
+			fmt.Fprintln(w, velo.FormatLogOneline(info.Meta, info.Tags))
 		default:
-			if err := veto.FormatLogBlock(info.Meta, info.Tags, renames, w); err != nil {
+			if err := velo.FormatLogBlock(info.Meta, info.Tags, renames, w); err != nil {
 				return err
 			}
 		}
@@ -677,20 +772,20 @@ func cmdShow(p *parsed) error {
 	if err != nil {
 		return err
 	}
-	entries := veto.ChangeEntriesRenamed(meta, renames)
+	entries := velo.ChangeEntriesRenamed(meta, renames)
 	if len(paths) > 0 {
 		entries = filterEntries(entries, paths)
 	}
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
 	if p.bools["short"] {
-		return veto.FormatNameStatus(entries, w)
+		return velo.FormatNameStatus(entries, w)
 	}
-	return veto.FormatLogBlock(meta, tags, renames, w)
+	return velo.FormatLogBlock(meta, tags, renames, w)
 }
 
-func filterEntries(entries []veto.LogEntry, paths []string) []veto.LogEntry {
-	var out []veto.LogEntry
+func filterEntries(entries []velo.LogEntry, paths []string) []velo.LogEntry {
+	var out []velo.LogEntry
 	for _, e := range entries {
 		for _, f := range paths {
 			if matchesPrefix(f, e.Path) {
@@ -757,7 +852,7 @@ func cmdDiff(p *parsed) error {
 		}
 		pathFilter = args[2]
 	}
-	entries, err := veto.DiffStatus(s.store, s.cfg, s.filter, aID, bID)
+	entries, err := velo.DiffStatus(s.store, s.cfg, s.filter, aID, bID)
 	if err != nil {
 		return err
 	}
@@ -765,7 +860,7 @@ func cmdDiff(p *parsed) error {
 		entries = applyDiffRenames(s.store, aID, bID, entries)
 	}
 	if pathFilter != "" {
-		var kept []veto.LogEntry
+		var kept []velo.LogEntry
 		for _, e := range entries {
 			if matchesPrefix(pathFilter, e.Path) {
 				kept = append(kept, e)
@@ -776,7 +871,7 @@ func cmdDiff(p *parsed) error {
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
 	if p.bools["short"] {
-		return veto.FormatNameStatus(entries, w)
+		return velo.FormatNameStatus(entries, w)
 	}
 	for _, e := range entries {
 		if strings.HasPrefix(e.Path, "") && e.Status == "R" {
@@ -790,7 +885,7 @@ func cmdDiff(p *parsed) error {
 	return nil
 }
 
-func applyDiffRenames(store *veto.Store, aID, bID string, entries []veto.LogEntry) []veto.LogEntry {
+func applyDiffRenames(store *velo.Store, aID, bID string, entries []velo.LogEntry) []velo.LogEntry {
 	aMeta, err := store.ReadMeta(aID)
 	if err != nil {
 		return entries
@@ -799,11 +894,11 @@ func applyDiffRenames(store *veto.Store, aID, bID string, entries []veto.LogEntr
 	if err != nil {
 		return entries
 	}
-	aEntries := map[string]veto.Entry{}
+	aEntries := map[string]velo.Entry{}
 	for _, e := range aMeta.Entries {
 		aEntries[e.Path] = e
 	}
-	bEntries := map[string]veto.Entry{}
+	bEntries := map[string]velo.Entry{}
 	for _, e := range bMeta.Entries {
 		bEntries[e.Path] = e
 	}
@@ -816,7 +911,7 @@ func applyDiffRenames(store *veto.Store, aID, bID string, entries []veto.LogEntr
 			added = append(added, e.Path)
 		}
 	}
-	renames := veto.DetectRenames(aEntries, bEntries, deleted, added)
+	renames := velo.DetectRenames(aEntries, bEntries, deleted, added)
 	if len(renames) == 0 {
 		return entries
 	}
@@ -824,12 +919,12 @@ func applyDiffRenames(store *veto.Store, aID, bID string, entries []veto.LogEntr
 	for oldPath, newPath := range renames {
 		fromOf[newPath] = oldPath
 	}
-	var out []veto.LogEntry
+	var out []velo.LogEntry
 	for _, e := range entries {
 		switch e.Status {
 		case "A":
 			if oldPath, ok := fromOf[e.Path]; ok {
-				out = append(out, veto.LogEntry{Status: "R", Path: oldPath + " -> " + e.Path})
+				out = append(out, velo.LogEntry{Status: "R", Path: oldPath + " -> " + e.Path})
 				continue
 			}
 			out = append(out, e)
@@ -914,15 +1009,15 @@ func printOneFile(s *rootSetup, snap, path, rangeSpec string) error {
 	return fmt.Errorf("%s has no entry %q", id, rel)
 }
 
-func printEntry(s *rootSetup, id string, ent veto.Entry, rangeSpec string) error {
-	start, end, err := veto.ParseRange(rangeSpec, ent.Size)
+func printEntry(s *rootSetup, id string, ent velo.Entry, rangeSpec string) error {
+	start, end, err := velo.ParseRange(rangeSpec, ent.Size)
 	if err != nil {
 		return err
 	}
 	return s.store.DecodeEntryRange(id, ent, start, end, os.Stdout)
 }
 
-func printDiffEntry(s *rootSetup, aID, bID string, e veto.LogEntry, w *bufio.Writer) error {
+func printDiffEntry(s *rootSetup, aID, bID string, e velo.LogEntry, w *bufio.Writer) error {
 	fmt.Fprintf(w, "diff %s %s %s\n", e.Status, aID, e.Path)
 	aBytes := []byte{}
 	if e.Status != "A" {
@@ -948,7 +1043,7 @@ func printDiffEntry(s *rootSetup, aID, bID string, e veto.LogEntry, w *bufio.Wri
 			bBytes = b
 		}
 	}
-	fmt.Fprint(w, veto.UnifiedDiff(aID+":"+e.Path, bID+":"+e.Path, aBytes, bBytes))
+	fmt.Fprint(w, velo.UnifiedDiff(aID+":"+e.Path, bID+":"+e.Path, aBytes, bBytes))
 	return nil
 }
 
@@ -999,7 +1094,7 @@ func cmdRestore(p *parsed) error {
 		return err
 	}
 	paths := p.positionals[1:]
-	var selected []veto.Entry
+	var selected []velo.Entry
 	for _, ent := range meta.Entries {
 		if len(paths) == 0 {
 			selected = append(selected, ent)
@@ -1025,7 +1120,7 @@ func cmdRestore(p *parsed) error {
 
 // restoreOne restores one entry, prompting per differing file when the caller
 // reports an interactive terminal.
-func restoreOne(s *rootSetup, id string, ent veto.Entry, destDir string, overwrite, interactive bool) error {
+func restoreOne(s *rootSetup, id string, ent velo.Entry, destDir string, overwrite, interactive bool) error {
 	force := overwrite
 	dst := filepath.Join(destDir, filepath.FromSlash(ent.Path))
 	if interactive {
@@ -1224,7 +1319,7 @@ func cmdMigrate(p *parsed) error {
 		return err
 	}
 	warnings, err := s.engine.Migrate(func(format string, args ...any) {
-		fmt.Printf("veto: "+format+"\n", args...)
+		fmt.Printf("velo: "+format+"\n", args...)
 	})
 	if err != nil {
 		return err
@@ -1307,7 +1402,7 @@ func cmdHash(p *parsed) error {
 		return fmt.Errorf("hash needs a file path")
 	}
 	for _, path := range p.positionals {
-		sum, size, err := veto.HashFile(path)
+		sum, size, err := velo.HashFile(path)
 		if err != nil {
 			return err
 		}

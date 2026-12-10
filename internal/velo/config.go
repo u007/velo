@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"fmt"
@@ -44,15 +44,15 @@ type Overrides struct {
 	ConfigPath     string
 }
 
-const ConfigFileName = ".vetoconf.conf"
+const ConfigFileName = ".veloconf.conf"
 
 // DefaultConfig returns built-in defaults for root (absolute).
 func DefaultConfig(root string) Config {
 	return Config{
 		Root:         root,
-		Dest:         ".veto",
+		Dest:         ".velo",
 		Interval:     12 * time.Second,
-		Retention:    7 * 24 * time.Hour,
+		Retention:    24 * time.Hour,
 		Workers:      20,
 		MaxSize:      20 << 20,
 		IgnoreBinary: true,
@@ -61,7 +61,7 @@ func DefaultConfig(root string) Config {
 }
 
 // LoadConfig applies precedence: defaults < config file < overrides.
-// Config file: overrides.ConfigPath if set, else <root>/.vetoconf.conf.
+// Config file: overrides.ConfigPath if set, else <root>/.veloconf.conf.
 func LoadConfig(rootAbs string, ov Overrides) (Config, error) {
 	cfg := DefaultConfig(rootAbs)
 	cfgFile := ov.ConfigPath

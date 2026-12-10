@@ -1,8 +1,9 @@
-package veto
+package velo
 
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func newFixture(t *testing.T) *engineFixture {
 	t.Helper()
 	root := t.TempDir()
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	cfg.Workers = 4
 	cfg.IgnoreBinary = false
 	filter, err := BuildFilter(root, cfg.DestAbs, cfg, nil, nil)
@@ -205,6 +206,70 @@ func TestStoreObjectsAreReadOnly(t *testing.T) {
 	}
 	if info.Mode().Perm()&0o222 != 0 {
 		t.Errorf("object should be read-only, mode=%v", info.Mode().Perm())
+	}
+}
+
+func TestStoreIsOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits do not apply on Windows")
+	}
+	f := newFixture(t)
+	f.write(t, "a.txt", "data\n")
+	res := f.snapshot(t, time.Now())
+	assertOwnerOnly(t, f, res.ID)
+}
+
+func TestRestrictTightensExistingStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits do not apply on Windows")
+	}
+	f := newFixture(t)
+	f.write(t, "a.txt", "data\n")
+	res := f.snapshot(t, time.Now())
+	// Simulate a store written before owner-only permissions.
+	obj := f.store.ContentPath(res.ID, f.entry(t, res.ID, "a.txt"))
+	loose := map[string]os.FileMode{
+		f.cfg.DestAbs:            0o755,
+		filepath.Dir(obj):        0o755,
+		obj:                      0o444,
+		f.store.MetaPath(res.ID): 0o644,
+	}
+	for p, m := range loose {
+		if err := os.Chmod(p, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.store.Restrict(); err != nil {
+		t.Fatal(err)
+	}
+	assertOwnerOnly(t, f, res.ID)
+	info, err := os.Stat(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Errorf("object must stay read-only for the owner, mode=%v", info.Mode().Perm())
+	}
+}
+
+func assertOwnerOnly(t *testing.T, f *engineFixture, id string) {
+	t.Helper()
+	obj := f.store.ContentPath(id, f.entry(t, id, "a.txt"))
+	for _, p := range []string{
+		f.cfg.DestAbs,
+		filepath.Dir(obj),
+		obj,
+		f.store.MetaPath(id),
+		f.store.LastPath(),
+		f.store.FormatPath(),
+	} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s must not be readable by group or others, mode=%v", p, info.Mode().Perm())
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"encoding/json"
@@ -149,7 +149,7 @@ func ReadFormat(dir string) (FormatInfo, bool, error) {
 // Ensure prepares the store. Existing format-1 stores must be migrated first.
 func (s *Store) Ensure() error {
 	for _, dir := range []string{s.Dir, s.MetaDir(), s.ObjectsDir()} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create store dir %s: %w", dir, err)
 		}
 	}
@@ -165,7 +165,7 @@ func (s *Store) Ensure() error {
 		}
 	case fi.Format == FormatLegacy:
 		s.format = FormatLegacy
-		return fmt.Errorf("store %s uses the legacy mirror layout; run 'veto migrate' to convert it to the content-addressed format", s.Dir)
+		return fmt.Errorf("store %s uses the legacy mirror layout; run 'velo migrate' to convert it to the content-addressed format", s.Dir)
 	case fi.Format == FormatCAS:
 		s.format = FormatCAS
 		if fi.Encrypted != s.Encrypted() {
@@ -182,6 +182,33 @@ func (s *Store) Ensure() error {
 	return s.cleanTempFiles()
 }
 
+// Restrict removes group and other access from every file and directory in
+// the store. `velo init` runs it once, so stores made before owner-only
+// permissions are tightened without touching each snapshot pass.
+func (s *Store) Restrict() error {
+	return filepath.WalkDir(s.Dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("restrict store: walk %s: %w", path, err)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("restrict store: stat %s: %w", path, err)
+		}
+		perm := info.Mode().Perm()
+		want := perm &^ 0o077
+		if d.IsDir() {
+			want = 0o700
+		}
+		if perm == want {
+			return nil
+		}
+		if err := os.Chmod(path, want); err != nil {
+			return fmt.Errorf("restrict store: chmod %s: %w", path, err)
+		}
+		return nil
+	})
+}
+
 // Open attaches to an existing store without creating or probing anything.
 func (s *Store) Open() error {
 	fi, exists, err := ReadFormat(s.Dir)
@@ -189,7 +216,7 @@ func (s *Store) Open() error {
 		return err
 	}
 	if !exists {
-		return fmt.Errorf("no store at %s; run 'veto init' first", s.Dir)
+		return fmt.Errorf("no store at %s; run 'velo init' first", s.Dir)
 	}
 	s.format = fi.Format
 	if fi.Encrypted != s.Encrypted() {
@@ -212,7 +239,7 @@ func (s *Store) writeFormat() error {
 	if err != nil {
 		return fmt.Errorf("encode FORMAT: %w", err)
 	}
-	return writeFileAtomic(s.FormatPath(), append(data, '\n'), 0o644)
+	return writeFileAtomic(s.FormatPath(), append(data, '\n'), 0o600)
 }
 
 func (s *Store) cleanTempFiles() error {
@@ -281,7 +308,7 @@ func (s *Store) LastID() (string, error) {
 
 // SetLastID atomically records the latest snapshot id.
 func (s *Store) SetLastID(id string) error {
-	return writeFileAtomic(s.LastPath(), []byte(id+"\n"), 0o644)
+	return writeFileAtomic(s.LastPath(), []byte(id+"\n"), 0o600)
 }
 
 // ListIDs returns snapshot ids newest first, from the meta directory (both
@@ -320,7 +347,7 @@ func (s *Store) ReadMeta(id string) (Meta, error) {
 
 // WriteMeta atomically writes one snapshot manifest.
 func (s *Store) WriteMeta(m Meta) error {
-	if err := os.MkdirAll(s.MetaDir(), 0o755); err != nil {
+	if err := os.MkdirAll(s.MetaDir(), 0o700); err != nil {
 		return fmt.Errorf("create meta dir: %w", err)
 	}
 	if m.Format == 0 {
@@ -331,7 +358,7 @@ func (s *Store) WriteMeta(m Meta) error {
 	if err != nil {
 		return fmt.Errorf("encode meta %s: %w", m.ID, err)
 	}
-	return writeFileAtomic(s.MetaPath(m.ID), append(data, '\n'), 0o644)
+	return writeFileAtomic(s.MetaPath(m.ID), append(data, '\n'), 0o600)
 }
 
 // ReadTags loads the tag table (empty when absent).
@@ -374,7 +401,7 @@ func (s *Store) writeTagsLocked(tags map[string]Tag) error {
 	if err != nil {
 		return fmt.Errorf("encode tags: %w", err)
 	}
-	return writeFileAtomic(s.TagsPath(), append(data, '\n'), 0o644)
+	return writeFileAtomic(s.TagsPath(), append(data, '\n'), 0o600)
 }
 
 // SetTag writes one tag pointing at snapshot id.

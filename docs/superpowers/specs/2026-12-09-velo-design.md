@@ -1,11 +1,11 @@
-# veto — content-addressed directory versioning — design spec
+# velo — content-addressed directory versioning — design spec
 
 Date: 2026-12-09 (v1) · Updated 2026-12-10 (format 2 feature pass) ·
-Binary: `veto`
+Binary: `velo`
 
 ## 1. Purpose
 
-`veto` snapshots any directory into a content-addressed store, keeps a bounded
+`velo` snapshots any directory into a content-addressed store, keeps a bounded
 history, and lets you inspect, diff, tag, read (whole or chunked) and restore
 files and folders — git-style subcommands, one binary.
 
@@ -16,7 +16,7 @@ stores, Windows directory hardlinks, transparent filesystem mounting.
 
 `init`, `watch`, `once`, `status`, `list`, `log`, `show`, `diff`, `cat`,
 `restore` (`checkout` alias), `tag`, `prune`, `gc`, `verify`, `migrate`,
-`push`, `pull`, `hash`, `version`, `help`. `veto` with no arguments runs
+`push`, `pull`, `hash`, `version`, `help`. `velo` with no arguments runs
 `watch` on `.`.
 
 Flags may precede or follow positional paths; `--` ends flag parsing.
@@ -25,15 +25,15 @@ Repeatable flags: `--ignore`, `--include`, `--root`.
 
 ## 3. Configuration
 
-Precedence: defaults < `<root>/.vetoconf.conf` (or `--config`) < CLI flags.
+Precedence: defaults < `<root>/.veloconf.conf` (or `--config`) < CLI flags.
 
-Keys: `interval` (12s), `dest` (`.veto`), `retention` (7d, 0 = forever),
+Keys: `interval` (12s), `dest` (`.velo`), `retention` (1d, 0 = forever),
 `workers` (20), `maxSize` (20MB, 0 = unlimited), `ignoreBinary` (true),
 `verifyModified` (false), `watchMode` (`poll`|`fsnotify`), `encrypt` (false),
 `key`, `ignore`, `include`. Durations accept `d`/`w`; sizes accept binary
 units. List values split on commas outside quotes with `\"`, `\\`, `\,`
-escapes. `.vetoignore` adds ignore patterns and is itself never snapshotted;
-`.vetoconf.conf` is.
+escapes. `.veloignore` adds ignore patterns and is itself never snapshotted;
+`.veloconf.conf` is.
 
 ## 4. Store format 2 (content-addressed)
 
@@ -58,17 +58,17 @@ when nothing changed no snapshot is created. `verifyModified=true` hashes
 unchanged-looking files and catches same-size, same-mtime edits. Manifests are
 written atomically after all objects land.
 
-Format 1 (per-snapshot mirror trees) remains readable; `veto migrate` converts
+Format 1 (per-snapshot mirror trees) remains readable; `velo migrate` converts
 it, hardlinking snapshot files into objects and falling back to a logged copy
 on the hardlink limit (EMLINK). `Ensure` refuses to write format 1.
 
 ## 5. Filtering
 
-Order: built-in defaults, `.vetoignore`, config, CLI; last match wins, `!`
+Order: built-in defaults, `.veloignore`, config, CLI; last match wins, `!`
 negates. Include beats ignores and both gates. Patterns: basename at any depth,
 anchored when a slash is present (including a leading slash), trailing slash =
 dirs only, `**` spans segments. Defaults cover VCS dirs, package caches,
-build output, OS junk, bytecode/temp files, and `.vetoignore`. `.env*` is kept.
+build output, OS junk, bytecode/temp files, and `.veloignore`. `.env*` is kept.
 The dest is always excluded, even from includes. Binary detection reads at most
 512 bytes. Symlinked dirs, FIFOs, sockets and devices are skipped with a
 warning; symlinked files are read through.

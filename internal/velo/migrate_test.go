@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"os"
@@ -20,21 +20,21 @@ type legacyMeta struct {
 
 func TestEnsureRejectsLegacyStore(t *testing.T) {
 	root := t.TempDir()
-	dest := filepath.Join(root, ".veto")
+	dest := filepath.Join(root, ".velo")
 	if err := os.MkdirAll(filepath.Join(dest, "snapshots"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	store := NewStore(root, dest)
 	store.SetCodec(PlainCodec())
 	if err := store.Ensure(); err == nil {
-		t.Fatal("Ensure must refuse a legacy store and point at veto migrate")
+		t.Fatal("Ensure must refuse a legacy store and point at velo migrate")
 	}
 }
 
 func TestEncryptedStoreRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	cfg := DefaultConfig(root)
-	cfg.DestAbs = filepath.Join(root, ".veto")
+	cfg.DestAbs = filepath.Join(root, ".velo")
 	cfg.Encrypt = true
 	cfg.Workers = 2
 	key := make([]byte, 32)

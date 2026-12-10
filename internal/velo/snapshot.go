@@ -1,4 +1,4 @@
-package veto
+package velo
 
 import (
 	"crypto/sha256"
@@ -149,7 +149,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		warnMu.Lock()
 		res.Warnings = append(res.Warnings, msg)
 		warnMu.Unlock()
-		opts.Logf("veto: %s", msg)
+		opts.Logf("velo: %s", msg)
 	}
 
 	jobs := make(chan int)
@@ -350,7 +350,7 @@ func (e *Engine) writeObject(src, rel string) (string, int64, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", 0, fmt.Errorf("stat object %s: %w", oid, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(obj), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(obj), 0o700); err != nil {
 		return "", 0, fmt.Errorf("create object dir: %w", err)
 	}
 
@@ -388,7 +388,7 @@ func (e *Engine) writeObject(src, rel string) (string, int64, error) {
 	if final.Size() != after.Size() || !final.ModTime().Equal(after.ModTime()) {
 		return "", 0, errSourceChanged
 	}
-	if err := os.Chmod(tmpName, 0o444); err != nil {
+	if err := os.Chmod(tmpName, 0o400); err != nil {
 		return "", 0, fmt.Errorf("chmod object %s: %w", rel, err)
 	}
 	if err := os.Rename(tmpName, obj); err != nil {
@@ -624,7 +624,7 @@ func (e *Engine) Migrate(logf func(string, ...any)) ([]string, error) {
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return warnings, fmt.Errorf("stat object %s: %w", ent.Hash, err)
 			}
-			if err := os.MkdirAll(filepath.Dir(obj), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(obj), 0o700); err != nil {
 				return warnings, fmt.Errorf("create object dir: %w", err)
 			}
 			src := e.Store.FileIn(id, ent.Path)
@@ -633,13 +633,13 @@ func (e *Engine) Migrate(logf func(string, ...any)) ([]string, error) {
 			if err := e.Store.link(src, tmp); err != nil {
 				if isLinkLimit(err) {
 					warnings = append(warnings, fmt.Sprintf("link limit on %s; copied fresh", ent.Path))
-					logf("veto: link limit on %s; copied fresh", ent.Path)
+					logf("velo: link limit on %s; copied fresh", ent.Path)
 				}
-				if copyErr := copyFileStream(src, tmp, 0o444); copyErr != nil {
+				if copyErr := copyFileStream(src, tmp); copyErr != nil {
 					return warnings, fmt.Errorf("migrate %s: %w", ent.Path, copyErr)
 				}
 			}
-			if err := os.Chmod(tmp, 0o444); err != nil {
+			if err := os.Chmod(tmp, 0o400); err != nil {
 				os.Remove(tmp)
 				return warnings, fmt.Errorf("chmod migrated object: %w", err)
 			}
@@ -663,8 +663,8 @@ func (e *Engine) Migrate(logf func(string, ...any)) ([]string, error) {
 	return warnings, nil
 }
 
-// copyFileStream copies any file to dst read-only (used for fresh bases).
-func copyFileStream(src, dst string, mode uint32) error {
+// copyFileStream copies any file to dst as an owner-only read-only object.
+func copyFileStream(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", src, err)
@@ -690,11 +690,7 @@ func copyFileStream(src, dst string, mode uint32) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp copy %s: %w", tmpName, err)
 	}
-	perm := os.FileMode(mode).Perm() &^ 0o222
-	if perm == 0 {
-		perm = 0o444
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
+	if err := os.Chmod(tmpName, 0o400); err != nil {
 		return fmt.Errorf("chmod temp copy %s: %w", tmpName, err)
 	}
 	if err := os.Rename(tmpName, dst); err != nil {
