@@ -3,10 +3,6 @@ package veto
 import (
 	"bufio"
 	"fmt"
-	"io"
-	"os"
-	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -15,9 +11,10 @@ import (
 // SnapshotInfo is one row of history.
 type SnapshotInfo struct {
 	Meta Meta
+	Tags []string
 }
 
-// List returns snapshot infos newest first, paginated.
+// List returns snapshot infos newest first, paginated, with their tags.
 func (s *Store) List(skip, limit int) ([]SnapshotInfo, error) {
 	ids, err := s.ListIDs()
 	if err != nil {
@@ -33,15 +30,30 @@ func (s *Store) List(skip, limit int) ([]SnapshotInfo, error) {
 	if limit > 0 && limit < len(ids) {
 		ids = ids[:limit]
 	}
+	tags, err := s.ReadTags()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]SnapshotInfo, 0, len(ids))
 	for _, id := range ids {
 		m, err := s.ReadMeta(id)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, SnapshotInfo{Meta: m})
+		out = append(out, SnapshotInfo{Meta: m, Tags: tagsForID(tags, id)})
 	}
 	return out, nil
+}
+
+func tagsForID(tags map[string]Tag, id string) []string {
+	var names []string
+	for name, tag := range tags {
+		if tag.Snapshot == id {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // ResolveSnapshotID resolves a full id or a unique prefix to a full snapshot id.
@@ -74,7 +86,8 @@ func (s *Store) ResolveSnapshotID(ref string) (string, error) {
 	}
 }
 
-// Changes touching a path filter: a directory matches everything under it.
+// pathMatches reports whether a path filter covers rel; a directory matches
+// everything under it.
 func pathMatches(filter, rel string) bool {
 	filter = strings.Trim(filter, "/")
 	if filter == "" {
@@ -86,20 +99,24 @@ func pathMatches(filter, rel string) bool {
 
 // LogEntry is one changed file inside one snapshot.
 type LogEntry struct {
-	Status string // A, M, D
+	Status string // A, M, D, R
 	Path   string
 }
 
-// Log returns snapshots newest first with their change entries, filtered by
-// an optional path and paginated.
-func (s *Store) Log(pathFilter string, skip, limit int) ([]SnapshotInfo, error) {
+// Log returns snapshots newest first, filtered by an optional path and an
+// optional since duration, then paginated.
+func (s *Store) Log(pathFilter string, since time.Duration, skip, limit int) ([]SnapshotInfo, error) {
 	infos, err := s.List(0, 0)
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	var kept []SnapshotInfo
 	for _, info := range infos {
 		m := info.Meta
+		if since > 0 && now.Sub(m.CreatedAt) > since {
+			continue
+		}
 		if pathFilter == "" {
 			kept = append(kept, info)
 			continue
@@ -140,38 +157,81 @@ func ChangeEntries(m Meta) []LogEntry {
 	for _, p := range m.Deleted {
 		out = append(out, LogEntry{Status: "D", Path: p})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Path == out[j].Path {
-			return out[i].Status < out[j].Status
-		}
-		return out[i].Path < out[j].Path
-	})
+	sortEntries(out)
 	return out
 }
 
-// shortID returns the timestamp part of a snapshot id (strip the .000Z tail).
+// ChangeEntriesRenamed folds display-time renames (old path -> new path) into
+// the A/M/D list, producing R entries.
+func ChangeEntriesRenamed(m Meta, renames map[string]string) []LogEntry {
+	if len(renames) == 0 {
+		return ChangeEntries(m)
+	}
+	toNew := map[string]string{}
+	for oldPath, newPath := range renames {
+		toNew[oldPath] = newPath
+	}
+	var out []LogEntry
+	for _, p := range m.Added {
+		renamedFrom := ""
+		for oldPath, newPath := range toNew {
+			if newPath == p {
+				renamedFrom = oldPath
+				break
+			}
+		}
+		if renamedFrom != "" {
+			out = append(out, LogEntry{Status: "R", Path: renamedFrom + " -> " + p})
+			continue
+		}
+		out = append(out, LogEntry{Status: "A", Path: p})
+	}
+	for _, p := range m.Modified {
+		out = append(out, LogEntry{Status: "M", Path: p})
+	}
+	for _, p := range m.Deleted {
+		if _, ok := toNew[p]; ok {
+			continue
+		}
+		out = append(out, LogEntry{Status: "D", Path: p})
+	}
+	sortEntries(out)
+	return out
+}
+
+func sortEntries(e []LogEntry) {
+	sort.Slice(e, func(i, j int) bool {
+		if e[i].Path == e[j].Path {
+			return e[i].Status < e[j].Status
+		}
+		return e[i].Path < e[j].Path
+	})
+}
+
+// shortID keeps the timestamp id readable without the trailing Z.
 func shortID(id string) string {
-	id = strings.TrimSuffix(id, "Z")
-	id = strings.ReplaceAll(id, "-", "")
-	return id
+	return strings.TrimSuffix(id, "Z")
 }
 
 // FormatLogBlock renders one snapshot in git-log-like block form.
-func FormatLogBlock(m Meta, w *bufio.Writer) error {
-	msg := fmt.Sprintf("snapshot %s", m.ID)
-	if _, err := fmt.Fprintln(w, msg); err != nil {
+func FormatLogBlock(m Meta, tags []string, renames map[string]string, w *bufio.Writer) error {
+	if _, err := fmt.Fprintf(w, "snapshot %s\n", m.ID); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(w, "Date:   %s\n", m.CreatedAt.Format(time.RFC3339)); err != nil {
 		return err
 	}
-	entries := ChangeEntries(m)
+	if len(tags) > 0 {
+		if _, err := fmt.Fprintf(w, "Tags:   %s\n", strings.Join(tags, ", ")); err != nil {
+			return err
+		}
+	}
+	entries := ChangeEntriesRenamed(m, renames)
 	if len(entries) == 0 {
 		if _, err := fmt.Fprintln(w, "\n    (no file changes)"); err != nil {
 			return err
 		}
-	}
-	if len(entries) > 0 {
+	} else {
 		if _, err := fmt.Fprintln(w, ""); err != nil {
 			return err
 		}
@@ -185,10 +245,14 @@ func FormatLogBlock(m Meta, w *bufio.Writer) error {
 	return err
 }
 
-// FormatLogOneline renders one line per snapshot.
-func FormatLogOneline(m Meta) string {
-	return fmt.Sprintf("%s %s +%d ~%d -%d",
-		shortID(m.ID), m.CreatedAt.Format("2006-01-02 15:04:05"),
+// FormatLogOneline renders one line per snapshot, with tags when present.
+func FormatLogOneline(m Meta, tags []string) string {
+	prefix := ""
+	if len(tags) > 0 {
+		prefix = "(" + strings.Join(tags, ", ") + ") "
+	}
+	return fmt.Sprintf("%s%s %s +%d ~%d -%d",
+		prefix, shortID(m.ID), m.CreatedAt.Format("2006-01-02 15:04:05"),
 		len(m.Added), len(m.Modified), len(m.Deleted))
 }
 
@@ -202,89 +266,8 @@ func FormatNameStatus(entries []LogEntry, w *bufio.Writer) error {
 	return nil
 }
 
-// ReadEntryChunk writes bytes [start,end) of one snapshot entry to w, using
-// Seek so bytes before start are never read into memory.
-func (s *Store) ReadEntryChunk(id string, ent Entry, start, end int64, w io.Writer) error {
-	if err := ValidateRelPath(ent.Path); err != nil {
-		return fmt.Errorf("snapshot %s entry %q: %w", id, ent.Path, err)
-	}
-	p := s.FileIn(id, ent.Path)
-	f, err := os.Open(p)
-	if err != nil {
-		return fmt.Errorf("open snapshot file %s: %w", p, err)
-	}
-	defer f.Close()
-	if start < 0 {
-		start = 0
-	}
-	if end < 0 || end > ent.Size {
-		end = ent.Size
-	}
-	if start > end {
-		return fmt.Errorf("invalid range %d:%d for %s (size %d)", start, end, ent.Path, ent.Size)
-	}
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return fmt.Errorf("seek %s: %w", p, err)
-	}
-	n, err := io.CopyN(w, f, end-start)
-	if err != nil && !errIsEOF(err) {
-		return fmt.Errorf("read %s: %w", p, err)
-	}
-	if n != end-start {
-		return fmt.Errorf("short read on %s: got %d of %d bytes", p, n, end-start)
-	}
-	return nil
-}
-
-// FindEntriesByHash returns every (snapshot, entry) whose content hash matches
-// ref (full or prefix >= 4 chars), newest snapshot first, optionally narrowed
-// to a path.
-func (s *Store) FindEntriesByHash(ref, fileFilter string) ([]HashMatch, error) {
-	if len(ref) < 4 {
-		return nil, fmt.Errorf("hash prefix %q is too short (need at least 4 characters)", ref)
-	}
-	ids, err := s.ListIDs()
-	if err != nil {
-		return nil, err
-	}
-	var out []HashMatch
-	for _, id := range ids {
-		m, err := s.ReadMeta(id)
-		if err != nil {
-			return nil, err
-		}
-		for _, ent := range m.Entries {
-			if ent.Hash == "" || !strings.HasPrefix(ent.Hash, strings.ToLower(ref)) {
-				continue
-			}
-			if fileFilter != "" && !fileMatches(fileFilter, ent.Path) {
-				continue
-			}
-			out = append(out, HashMatch{Snapshot: id, Entry: ent})
-		}
-	}
-	return out, nil
-}
-
-func fileMatches(filter, rel string) bool {
-	filter = strings.Trim(filter, "/")
-	if filter == "" {
-		return true
-	}
-	if strings.Contains(filter, "/") {
-		return strings.Trim(rel, "/") == filter
-	}
-	return path.Base(rel) == filter
-}
-
-// HashMatch is one content-hash hit in one snapshot.
-type HashMatch struct {
-	Snapshot string
-	Entry    Entry
-}
-
-// ParseRange parses "START:END", "START:", ":END" or "N" (single byte offset
-// to EOF) into a [start,end) pair. end == -1 means "to EOF".
+// ParseRange parses "START:END", "START:", ":END" or "N" (N to EOF) into a
+// [start,end) pair. END is exclusive.
 func ParseRange(spec string, size int64) (int64, int64, error) {
 	if spec == "" {
 		return 0, size, nil
@@ -325,42 +308,5 @@ func parseI64(s string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("not a number: %q", s)
 	}
-	return v, err
-}
-
-// RestoreEntry copies one snapshot entry to destDir (as a real copy, never a
-// link) and reports whether it wrote, skipped an identical file, or refused.
-func (s *Store) RestoreEntry(id string, ent Entry, destDir string, overwrite bool) (result string, err error) {
-	if err := ValidateRelPath(ent.Path); err != nil {
-		return "", fmt.Errorf("snapshot %s entry %q: %w", id, ent.Path, err)
-	}
-	src := s.FileIn(id, ent.Path)
-	dst := filepath.Join(destDir, filepath.FromSlash(ent.Path))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return "", fmt.Errorf("create restore dir for %s: %w", ent.Path, err)
-	}
-	if info, err := os.Stat(dst); err == nil {
-		if info.IsDir() {
-			return "", fmt.Errorf("restore target %s is a directory", dst)
-		}
-		existingHash, _, err := HashFile(dst)
-		if err != nil {
-			return "", err
-		}
-		if existingHash == ent.Hash {
-			return "identical", nil
-		}
-		if !overwrite {
-			return "", fmt.Errorf("refusing to overwrite %s: contents differ (use --overwrite)", dst)
-		}
-	} else if !errIsNotExist(err) {
-		return "", fmt.Errorf("stat restore target %s: %w", dst, err)
-	}
-	if err := copyFileStreamFromSource(src, dst, ent.Mode); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(dst, os.FileMode(ent.Mode).Perm()); err != nil {
-		return "", fmt.Errorf("chmod restored %s: %w", dst, err)
-	}
-	return "written", nil
+	return v, nil
 }

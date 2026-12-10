@@ -164,6 +164,8 @@ var defaultIgnorePatterns = []string{
 	"__pycache__/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/", ".venv/", "venv/",
 	// generic caches / coverage
 	".cache/", "coverage/", ".nyc_output/",
+	// veto's own ignore list is tool config, never user data
+	".vetoignore",
 	// OS junk
 	".DS_Store", "Thumbs.db", "desktop.ini",
 	// bytecode / temp files

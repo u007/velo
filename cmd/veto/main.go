@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/term"
 
 	"veto/internal/veto"
 )
@@ -24,13 +27,13 @@ func main() {
 	}
 }
 
-const usage = `veto — hardlink-incremental directory versioning
+const usage = `veto — content-addressed directory versioning
 
 Usage: veto <command> [flags] [paths...]
 
 Commands:
-  init      Create the backup store and .vetoconf.conf template
-  watch     Poll the directory and snapshot changes (default)
+  init      Create the store and .vetoconf.conf template
+  watch     Poll or fsnotify-watch the directory (default)
   once      Take one snapshot now (no change -> no snapshot)
   status    Show pending changes vs the latest snapshot
   list      List snapshots (newest first)
@@ -39,23 +42,36 @@ Commands:
   diff      Diff two snapshots, or a snapshot vs the working tree
   cat       Print a stored file, whole or a byte range
   restore   Restore files/folders from a snapshot
-  prune     Delete snapshots older than retention
+  tag       Create, list, or delete snapshot tags
+  prune     Delete snapshots older than retention and collect objects
+  gc        Delete unreferenced objects
   verify    Re-hash stored files and report corruption
+  migrate   Convert a legacy mirror store to the object store
+  push      Mirror the store to an rclone remote
+  pull      Mirror the store from an rclone remote
   hash      Print the SHA-256 of a working file
   version   Print the version
   help      Print this help
 
 Global flags:
   --config PATH        Config file (default <root>/.vetoconf.conf)
-  --root DIR           Watched root (repeatable; default .)
+  --root DIR           Watched root (default .)
   --interval DUR       Poll interval (default 12s)
   --dest DIR           Backup destination (default <root>/.veto)
-  --retention DUR      Keep snapshots for this long (default 7d, 0 = forever)
+  --retention DUR      Keep snapshots this long (default 7d, 0 = forever)
   --workers N          Concurrent copy workers (default 20)
   --max-size SIZE      Skip files bigger than this (default 20MB, 0 = unlimited)
   --ignore PATTERN     Extra ignore pattern (repeatable)
-  --include PATTERN    Force-include a path (repeatable, beats ignores/gates)
+  --include PATTERN    Force-include a path (repeatable)
   --ignore-binary=BOOL Skip binary files (default true)
+  --verify-modified=BOOL  Re-hash unchanged-looking files (default false)
+  --watch-mode MODE    poll or fsnotify (default poll)
+  --encrypt=BOOL       Encrypt objects at rest (key outside the store)
+  --key PATH           Encryption key file
+  --since DUR          log: only snapshots newer than this
+  --message TEXT       tag: attach a message
+  --delete             tag: delete the named tag
+  --rclone PATH        push/pull: rclone binary (default rclone)
   --                End flag parsing; later args are paths
 
 See README.md for the full manual.
@@ -68,21 +84,14 @@ type parsed struct {
 	positionals []string
 }
 
-func (p *parsed) value(name string) string {
-	if v, ok := p.values[name]; ok {
-		return v
-	}
-	return ""
-}
+func (p *parsed) value(name string) string { return p.values[name] }
 
 func (p *parsed) has(name string) bool {
 	if _, ok := p.values[name]; ok {
 		return true
 	}
-	if _, ok := p.bools[name]; ok {
-		return true
-	}
-	return false
+	_, ok := p.bools[name]
+	return ok
 }
 
 func (p *parsed) intValue(name string, def int) (int, error) {
@@ -97,18 +106,20 @@ func (p *parsed) intValue(name string, def int) (int, error) {
 	return n, nil
 }
 
-// valueFlags take one argument; boolFlags take none; everything else is a path.
 var valueFlags = map[string]bool{
 	"config": true, "root": true, "interval": true, "dest": true, "retention": true,
 	"workers": true, "max-size": true, "ignore": true, "include": true,
 	"limit": true, "skip": true, "range": true, "hash": true, "file": true, "to": true,
+	"since": true, "message": true, "m": true, "rclone": true, "key": true,
+	"watch-mode": true, "encrypt": true, "verify-modified": true,
 }
 
 var multiFlags = map[string]bool{"root": true, "ignore": true, "include": true}
 
 var boolFlags = map[string]bool{
 	"short": true, "oneline": true, "name-status": true, "overwrite": true,
-	"ignore-binary": true, "help": true, "h": true,
+	"ignore-binary": true, "verify-modified": true, "encrypt": true, "delete": true,
+	"help": true, "h": true,
 }
 
 func parseArgs(args []string) (*parsed, error) {
@@ -131,6 +142,20 @@ func parseArgs(args []string) (*parsed, error) {
 			inline = name[idx+1:]
 			name = name[:idx]
 			hasInline = true
+		}
+		// Boolean flags may also appear in valueFlags so that --flag=false
+		// works. A bare occurrence is a boolean true.
+		if boolFlags[name] && !hasInline {
+			p.bools[name] = true
+			continue
+		}
+		if valueFlags[name] && hasInline && boolFlags[name] {
+			b, err := veto.ParseBool(inline)
+			if err != nil {
+				return nil, fmt.Errorf("--%s: %w", name, err)
+			}
+			p.bools[name] = b
+			continue
 		}
 		if valueFlags[name] {
 			val := inline
@@ -169,21 +194,20 @@ func run(args []string) error {
 	if len(args) == 0 {
 		args = []string{"watch"}
 	}
-	if strings.HasPrefix(args[0], "-") {
-		// Flags without a command: default to watch.
-		args = append([]string{"watch"}, args...)
-	}
-	cmd := args[0]
-	rest := args[1:]
-	switch cmd {
-	case "help", "-h", "--help":
-		fmt.Print(usage)
-		return nil
+	// Handle the top-level informational forms before any command defaulting.
+	switch args[0] {
 	case "version", "-v", "--version":
 		fmt.Printf("veto %s\n", version)
 		return nil
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
 	}
-	p, err := parseArgs(rest)
+	if strings.HasPrefix(args[0], "-") {
+		args = append([]string{"watch"}, args...)
+	}
+	cmd := args[0]
+	p, err := parseArgs(args[1:])
 	if err != nil {
 		return err
 	}
@@ -192,6 +216,12 @@ func run(args []string) error {
 		return nil
 	}
 	switch cmd {
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
+	case "version", "-v", "--version":
+		fmt.Printf("veto %s\n", version)
+		return nil
 	case "init":
 		return cmdInit(p)
 	case "watch":
@@ -212,10 +242,20 @@ func run(args []string) error {
 		return cmdCat(p)
 	case "restore", "checkout":
 		return cmdRestore(p)
+	case "tag":
+		return cmdTag(p)
 	case "prune":
 		return cmdPrune(p)
+	case "gc":
+		return cmdGC(p)
 	case "verify":
 		return cmdVerify(p)
+	case "migrate":
+		return cmdMigrate(p)
+	case "push":
+		return cmdPush(p)
+	case "pull":
+		return cmdPull(p)
 	case "hash":
 		return cmdHash(p)
 	default:
@@ -247,12 +287,36 @@ func rootsFrom(p *parsed) ([]string, error) {
 	return out, nil
 }
 
+func singleRoot(p *parsed) (string, error) {
+	root := "."
+	if rs := p.multi["root"]; len(rs) > 0 {
+		if len(rs) > 1 {
+			return "", fmt.Errorf("--root may be given only once for this command")
+		}
+		root = rs[0]
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("root %s: %w", abs, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("root %s is not a directory", abs)
+	}
+	return abs, nil
+}
+
 func overridesFrom(p *parsed) veto.Overrides {
 	ov := veto.Overrides{
 		Interval:   p.value("interval"),
 		Dest:       p.value("dest"),
 		Retention:  p.value("retention"),
 		MaxSize:    p.value("max-size"),
+		WatchMode:  p.value("watch-mode"),
+		KeyFile:    p.value("key"),
 		ConfigPath: p.value("config"),
 	}
 	if p.has("workers") {
@@ -264,6 +328,14 @@ func overridesFrom(p *parsed) veto.Overrides {
 		b := p.bools["ignore-binary"]
 		ov.IgnoreBinary = &b
 	}
+	if p.has("verify-modified") {
+		b := p.bools["verify-modified"]
+		ov.VerifyModified = &b
+	}
+	if p.has("encrypt") {
+		b := p.bools["encrypt"]
+		ov.Encrypt = &b
+	}
 	return ov
 }
 
@@ -274,28 +346,66 @@ type rootSetup struct {
 	engine *veto.Engine
 }
 
+func defaultKeyPath() string {
+	if dir, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(dir, "veto", "key")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "veto", "key")
+}
+
 func setupRoot(root string, p *parsed) (*rootSetup, error) {
 	cfg, err := veto.LoadConfig(root, overridesFrom(p))
 	if err != nil {
 		return nil, err
+	}
+	encrypted := cfg.Encrypt
+	if fi, exists, err := veto.ReadFormat(cfg.DestAbs); err != nil {
+		return nil, err
+	} else if exists {
+		encrypted = fi.Encrypted
+	}
+	codec := veto.PlainCodec()
+	if encrypted {
+		keyPath := cfg.KeyFile
+		if keyPath == "" {
+			keyPath = defaultKeyPath()
+		}
+		if rel, err := filepath.Rel(cfg.DestAbs, keyPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("encryption key %s must live outside the store %s", keyPath, cfg.DestAbs)
+		}
+		key, err := veto.LoadOrCreateKey(keyPath)
+		if err != nil {
+			return nil, err
+		}
+		codec, err = veto.NewCodec(key, true)
+		if err != nil {
+			return nil, err
+		}
+		cfg.KeyFile = keyPath
 	}
 	filter, err := veto.BuildFilter(root, cfg.DestAbs, cfg, p.multi["ignore"], p.multi["include"])
 	if err != nil {
 		return nil, err
 	}
 	store := veto.NewStore(root, cfg.DestAbs)
+	store.SetCodec(codec)
 	return &rootSetup{cfg: cfg, filter: filter, store: store, engine: veto.NewEngine(store)}, nil
 }
 
 const confTemplate = `# veto configuration for this directory.
 # Precedence: built-in defaults < this file < CLI flags.
-# Interval accepts Go durations plus d (days) and w (weeks): 12s, 30m, 7d.
+# Durations accept Go units plus d (days) and w (weeks): 12s, 30m, 7d.
 interval = 12s
 # dest = .veto
 # retention = 7d
 # workers = 20
 # maxSize = 20MB
 # ignoreBinary = true
+# verifyModified = false
+# watchMode = poll
+# encrypt = false
+# key = ~/.config/veto/key
 # ignore = node_modules/,__pycache__,*.log
 # include = .env,.env.*
 `
@@ -314,7 +424,7 @@ func cmdInit(p *parsed) error {
 			return err
 		}
 		confPath := filepath.Join(root, veto.ConfigFileName)
-		if _, err := os.Stat(confPath); errIsNotExist(err) {
+		if _, err := os.Stat(confPath); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(confPath, []byte(confTemplate), 0o644); err != nil {
 				return fmt.Errorf("write %s: %w", confPath, err)
 			}
@@ -330,13 +440,15 @@ func cmdWatch(p *parsed) error {
 	if err != nil {
 		return err
 	}
-	setups := make([]*rootSetup, 0, len(roots))
+	targets := make([]veto.WatchTarget, 0, len(roots))
 	for _, root := range roots {
 		s, err := setupRoot(root, p)
 		if err != nil {
 			return err
 		}
-		setups = append(setups, s)
+		targets = append(targets, veto.WatchTarget{Engine: s.engine, Config: s.cfg, Filter: s.filter})
+		fmt.Printf("watching %s (dest %s, mode %s, interval %s, retention %s)\n",
+			s.cfg.Root, s.cfg.DestAbs, s.cfg.WatchMode, s.cfg.Interval, s.cfg.Retention)
 	}
 	stop := make(chan struct{})
 	sig := make(chan os.Signal, 1)
@@ -348,26 +460,7 @@ func cmdWatch(p *parsed) error {
 	logf := func(format string, args ...any) {
 		fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 	}
-	if len(setups) == 1 {
-		s := setups[0]
-		fmt.Printf("watching %s (dest %s, interval %s, retention %s)\n", s.cfg.Root, s.cfg.DestAbs, s.cfg.Interval, s.cfg.Retention)
-		return veto.Watch(s.engine, s.cfg, s.filter, stop, logf)
-	}
-	errs := make(chan error, len(setups))
-	for _, s := range setups {
-		s := s
-		go func() {
-			fmt.Printf("watching %s (dest %s, interval %s)\n", s.cfg.Root, s.cfg.DestAbs, s.cfg.Interval)
-			errs <- veto.Watch(s.engine, s.cfg, s.filter, stop, logf)
-		}()
-	}
-	var firstErr error
-	for range setups {
-		if err := <-errs; err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return veto.WatchMulti(targets, stop, logf)
 }
 
 func cmdOnce(p *parsed) error {
@@ -407,6 +500,9 @@ func cmdStatus(p *parsed) error {
 		if err != nil {
 			return err
 		}
+		if err := s.store.Open(); err != nil {
+			return err
+		}
 		last, err := s.store.LastID()
 		if err != nil {
 			return err
@@ -422,8 +518,6 @@ func cmdStatus(p *parsed) error {
 				fmt.Printf("root:    %s\nstore:   %s\nsnapshot: %s\n", s.cfg.Root, s.cfg.DestAbs, last)
 			}
 		}
-		// status is sorted but unpaginated: the working-tree diff is bounded by
-		// the tree itself and spec only paginates list/log.
 		w := bufio.NewWriter(os.Stdout)
 		if err := veto.FormatNameStatus(entries, w); err != nil {
 			return err
@@ -444,6 +538,9 @@ func cmdList(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
 	limit, err := p.intValue("limit", 50)
 	if err != nil {
 		return err
@@ -459,10 +556,14 @@ func cmdList(p *parsed) error {
 	for _, info := range infos {
 		if p.bools["short"] {
 			fmt.Println(info.Meta.ID)
-		} else {
-			fmt.Printf("%s  %s  +%d ~%d -%d\n", info.Meta.ID, info.Meta.CreatedAt.Format(time.RFC3339),
-				len(info.Meta.Added), len(info.Meta.Modified), len(info.Meta.Deleted))
+			continue
 		}
+		tags := ""
+		if len(info.Tags) > 0 {
+			tags = " [" + strings.Join(info.Tags, ",") + "]"
+		}
+		fmt.Printf("%s  %s  +%d ~%d -%d%s\n", info.Meta.ID, info.Meta.CreatedAt.Format(time.RFC3339),
+			len(info.Meta.Added), len(info.Meta.Modified), len(info.Meta.Deleted), tags)
 	}
 	return nil
 }
@@ -476,6 +577,9 @@ func cmdLog(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
 	limit, err := p.intValue("limit", 50)
 	if err != nil {
 		return err
@@ -484,26 +588,37 @@ func cmdLog(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	var since time.Duration
+	if v := p.value("since"); v != "" {
+		since, err = veto.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid --since %q: %w", v, err)
+		}
+	}
 	filterPath := ""
 	if len(p.positionals) > 0 {
 		filterPath = p.positionals[0]
 	}
-	infos, err := s.store.Log(filterPath, skip, limit)
+	infos, err := s.store.Log(filterPath, since, skip, limit)
 	if err != nil {
 		return err
 	}
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
 	for _, info := range infos {
+		renames, err := s.store.RenamesFor(info.Meta.ID)
+		if err != nil {
+			return err
+		}
 		switch {
 		case p.bools["short"] || p.bools["name-status"]:
-			if err := veto.FormatNameStatus(veto.ChangeEntries(info.Meta), w); err != nil {
+			if err := veto.FormatNameStatus(veto.ChangeEntriesRenamed(info.Meta, renames), w); err != nil {
 				return err
 			}
 		case p.bools["oneline"]:
-			fmt.Fprintln(w, veto.FormatLogOneline(info.Meta))
+			fmt.Fprintln(w, veto.FormatLogOneline(info.Meta, info.Tags))
 		default:
-			if err := veto.FormatLogBlock(info.Meta, w); err != nil {
+			if err := veto.FormatLogBlock(info.Meta, info.Tags, renames, w); err != nil {
 				return err
 			}
 		}
@@ -518,6 +633,9 @@ func cmdShow(p *parsed) error {
 	}
 	s, err := setupRoot(root, p)
 	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
 		return err
 	}
 	if len(p.positionals) == 0 {
@@ -537,20 +655,27 @@ func cmdShow(p *parsed) error {
 		if err != nil {
 			return err
 		}
+		rel := strings.Trim(paths[0], "/")
 		for _, ent := range meta.Entries {
-			if ent.Path == strings.Trim(paths[0], "/") {
+			if ent.Path == rel {
 				return printEntry(s, id, ent, p.value("range"))
 			}
 		}
-		return fmt.Errorf("%s has no entry %q", id, paths[0])
+		return fmt.Errorf("%s has no entry %q", id, rel)
 	}
 	meta, err := s.store.ReadMeta(id)
 	if err != nil {
 		return err
 	}
-	// show prints one snapshot or one file; entries are sorted by ChangeEntries
-	// but unpaginated per spec (only list/log take --skip/--limit).
-	entries := veto.ChangeEntries(meta)
+	tags, err := s.store.TagsFor(id)
+	if err != nil {
+		return err
+	}
+	renames, err := s.store.RenamesFor(id)
+	if err != nil {
+		return err
+	}
+	entries := veto.ChangeEntriesRenamed(meta, renames)
 	if len(paths) > 0 {
 		entries = filterEntries(entries, paths)
 	}
@@ -559,7 +684,7 @@ func cmdShow(p *parsed) error {
 	if p.bools["short"] {
 		return veto.FormatNameStatus(entries, w)
 	}
-	return veto.FormatLogBlock(meta, w)
+	return veto.FormatLogBlock(meta, tags, renames, w)
 }
 
 func filterEntries(entries []veto.LogEntry, paths []string) []veto.LogEntry {
@@ -578,6 +703,10 @@ func filterEntries(entries []veto.LogEntry, paths []string) []veto.LogEntry {
 func matchesPrefix(filter, rel string) bool {
 	filter = strings.Trim(filter, "/")
 	rel = strings.Trim(rel, "/")
+	if strings.Contains(rel, " -> ") {
+		parts := strings.SplitN(rel, " -> ", 2)
+		return matchesPrefix(filter, parts[0]) || matchesPrefix(filter, parts[1])
+	}
 	return rel == filter || strings.HasPrefix(rel, filter+"/")
 }
 
@@ -590,12 +719,13 @@ func cmdDiff(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
 	args := p.positionals
-	var aID, bID string
-	var pathFilter string
+	var aID, bID, pathFilter string
 	switch len(args) {
 	case 0:
-		// latest snapshot vs working tree
 		aID, err = s.store.LastID()
 		if err != nil {
 			return err
@@ -614,9 +744,6 @@ func cmdDiff(p *parsed) error {
 		if err != nil {
 			return err
 		}
-		for _, ps := range p.positionals[2:] {
-			pathFilter = ps
-		}
 	default:
 		aID, err = s.store.ResolveSnapshotID(args[0])
 		if err != nil {
@@ -631,6 +758,9 @@ func cmdDiff(p *parsed) error {
 	entries, err := veto.DiffStatus(s.store, s.cfg, s.filter, aID, bID)
 	if err != nil {
 		return err
+	}
+	if bID != "" {
+		entries = applyDiffRenames(s.store, aID, bID, entries)
 	}
 	if pathFilter != "" {
 		var kept []veto.LogEntry
@@ -647,11 +777,70 @@ func cmdDiff(p *parsed) error {
 		return veto.FormatNameStatus(entries, w)
 	}
 	for _, e := range entries {
+		if strings.HasPrefix(e.Path, "") && e.Status == "R" {
+			fmt.Fprintf(w, "rename %s\n", e.Path)
+			continue
+		}
 		if err := printDiffEntry(s, aID, bID, e, w); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func applyDiffRenames(store *veto.Store, aID, bID string, entries []veto.LogEntry) []veto.LogEntry {
+	aMeta, err := store.ReadMeta(aID)
+	if err != nil {
+		return entries
+	}
+	bMeta, err := store.ReadMeta(bID)
+	if err != nil {
+		return entries
+	}
+	aEntries := map[string]veto.Entry{}
+	for _, e := range aMeta.Entries {
+		aEntries[e.Path] = e
+	}
+	bEntries := map[string]veto.Entry{}
+	for _, e := range bMeta.Entries {
+		bEntries[e.Path] = e
+	}
+	var deleted, added []string
+	for _, e := range entries {
+		switch e.Status {
+		case "D":
+			deleted = append(deleted, e.Path)
+		case "A":
+			added = append(added, e.Path)
+		}
+	}
+	renames := veto.DetectRenames(aEntries, bEntries, deleted, added)
+	if len(renames) == 0 {
+		return entries
+	}
+	fromOf := map[string]string{}
+	for oldPath, newPath := range renames {
+		fromOf[newPath] = oldPath
+	}
+	var out []veto.LogEntry
+	for _, e := range entries {
+		switch e.Status {
+		case "A":
+			if oldPath, ok := fromOf[e.Path]; ok {
+				out = append(out, veto.LogEntry{Status: "R", Path: oldPath + " -> " + e.Path})
+				continue
+			}
+			out = append(out, e)
+		case "D":
+			if _, ok := renames[e.Path]; ok {
+				continue
+			}
+			out = append(out, e)
+		default:
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func cmdCat(p *parsed) error {
@@ -661,6 +850,9 @@ func cmdCat(p *parsed) error {
 	}
 	s, err := setupRoot(root, p)
 	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
 		return err
 	}
 	hashRef := p.value("hash")
@@ -725,14 +917,14 @@ func printEntry(s *rootSetup, id string, ent veto.Entry, rangeSpec string) error
 	if err != nil {
 		return err
 	}
-	return s.store.ReadEntryChunk(id, ent, start, end, os.Stdout)
+	return s.store.DecodeEntryRange(id, ent, start, end, os.Stdout)
 }
 
 func printDiffEntry(s *rootSetup, aID, bID string, e veto.LogEntry, w *bufio.Writer) error {
 	fmt.Fprintf(w, "diff %s %s %s\n", e.Status, aID, e.Path)
 	aBytes := []byte{}
 	if e.Status != "A" {
-		b, err := s.store.ReadSnapshotFile(aID, e.Path)
+		b, err := s.store.ReadSnapshotPath(aID, e.Path)
 		if err != nil {
 			return err
 		}
@@ -741,21 +933,20 @@ func printDiffEntry(s *rootSetup, aID, bID string, e veto.LogEntry, w *bufio.Wri
 	bBytes := []byte{}
 	if e.Status != "D" {
 		if bID != "" {
-			b, err := s.store.ReadSnapshotFile(bID, e.Path)
+			b, err := s.store.ReadSnapshotPath(bID, e.Path)
 			if err != nil {
 				return err
 			}
 			bBytes = b
 		} else {
 			b, err := os.ReadFile(filepath.Join(s.cfg.Root, filepath.FromSlash(e.Path)))
-			if err != nil && !errIsNotExist(err) {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 			bBytes = b
 		}
 	}
-	diff := veto.UnifiedDiff(aID+":"+e.Path, bID+":"+e.Path, aBytes, bBytes)
-	fmt.Fprint(w, diff)
+	fmt.Fprint(w, veto.UnifiedDiff(aID+":"+e.Path, bID+":"+e.Path, aBytes, bBytes))
 	return nil
 }
 
@@ -766,6 +957,9 @@ func cmdRestore(p *parsed) error {
 	}
 	s, err := setupRoot(root, p)
 	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
 		return err
 	}
 	destDir := p.value("to")
@@ -788,12 +982,7 @@ func cmdRestore(p *parsed) error {
 		if len(matches) > 1 && fileRef == "" {
 			return fmt.Errorf("hash %q matches %d files; narrow with --file", hashRef, len(matches))
 		}
-		result, err := s.store.RestoreEntry(matches[0].Snapshot, matches[0].Entry, destDir, overwrite)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("%s %s\n", result, matches[0].Entry.Path)
-		return nil
+		return restoreOne(s, matches[0].Snapshot, matches[0].Entry, destDir, overwrite)
 	}
 	if len(p.positionals) == 0 {
 		return fmt.Errorf("restore needs a snapshot id")
@@ -824,12 +1013,120 @@ func cmdRestore(p *parsed) error {
 		return fmt.Errorf("snapshot %s has no matching files", id)
 	}
 	for _, ent := range selected {
-		result, err := s.store.RestoreEntry(id, ent, destDir, overwrite)
+		if err := restoreOne(s, id, ent, destDir, overwrite); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreOne restores one entry, prompting per differing file in a TTY.
+func restoreOne(s *rootSetup, id string, ent veto.Entry, destDir string, overwrite bool) error {
+	force := overwrite
+	dst := filepath.Join(destDir, filepath.FromSlash(ent.Path))
+	if !overwrite && term.IsTerminal(int(os.Stdin.Fd())) {
+		if info, err := os.Stat(dst); err == nil && !info.IsDir() {
+			same, err := s.store.EntryMatchesFile(ent, dst)
+			if err != nil {
+				return err
+			}
+			if !same {
+				yes, err := promptOverwrite(ent.Path)
+				if err != nil {
+					return err
+				}
+				if !yes {
+					fmt.Printf("skipped %s\n", ent.Path)
+					return nil
+				}
+				force = true
+			}
+		}
+	}
+	result, err := s.store.RestoreEntry(id, ent, destDir, force)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s %s\n", result, ent.Path)
+	return nil
+}
+
+func promptOverwrite(path string) (bool, error) {
+	fmt.Fprintf(os.Stderr, "overwrite %s? [y/N] ", path)
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return false, fmt.Errorf("read confirmation for %s: %w", path, err)
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	}
+	return false, nil
+}
+
+func cmdTag(p *parsed) error {
+	root, err := singleRoot(p)
+	if err != nil {
+		return err
+	}
+	s, err := setupRoot(root, p)
+	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
+	name := ""
+	if len(p.positionals) > 0 {
+		name = p.positionals[0]
+	}
+	if p.bools["delete"] {
+		if name == "" {
+			return fmt.Errorf("tag --delete needs a tag name")
+		}
+		if err := s.store.DeleteTag(name); err != nil {
+			return err
+		}
+		fmt.Printf("deleted tag %s\n", name)
+		return nil
+	}
+	if name == "" {
+		tags, err := s.store.ReadTags()
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s %s\n", result, ent.Path)
+		names := make([]string, 0, len(tags))
+		for n := range tags {
+			names = append(names, n)
+		}
+		sortStrings(names)
+		for _, n := range names {
+			t := tags[n]
+			if t.Message != "" {
+				fmt.Printf("%s  %s  %s\n", n, t.Snapshot, t.Message)
+			} else {
+				fmt.Printf("%s  %s\n", n, t.Snapshot)
+			}
+		}
+		return nil
 	}
+	snapRef := ""
+	if len(p.positionals) > 1 {
+		snapRef = p.positionals[1]
+	}
+	id, err := s.store.ResolveSnapshotID(snapRef)
+	if err != nil {
+		return err
+	}
+	msg := p.value("message")
+	if msg == "" {
+		msg = p.value("m")
+	}
+	if err := s.store.SetTag(name, id, msg); err != nil {
+		return err
+	}
+	fmt.Printf("tagged %s -> %s\n", name, id)
 	return nil
 }
 
@@ -842,9 +1139,38 @@ func cmdPrune(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
 	if err := s.engine.Prune(s.cfg.Retention, ""); err != nil {
 		return err
 	}
+	fmt.Println("pruned")
+	return nil
+}
+
+func cmdGC(p *parsed) error {
+	root, err := singleRoot(p)
+	if err != nil {
+		return err
+	}
+	s, err := setupRoot(root, p)
+	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
+	lock, err := veto.AcquireLock(s.store.LockPath())
+	if err != nil {
+		return fmt.Errorf("cannot gc while a watch holds the store: %w", err)
+	}
+	defer lock.Release()
+	removed, err := s.engine.GC(10 * time.Minute)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("removed %d object(s)\n", removed)
 	return nil
 }
 
@@ -857,9 +1183,11 @@ func cmdVerify(p *parsed) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
 	id := ""
 	if len(p.positionals) > 0 {
-		var err error
 		id, err = s.store.ResolveSnapshotID(p.positionals[0])
 		if err != nil {
 			return err
@@ -879,6 +1207,74 @@ func cmdVerify(p *parsed) error {
 	return nil
 }
 
+func cmdMigrate(p *parsed) error {
+	root, err := singleRoot(p)
+	if err != nil {
+		return err
+	}
+	s, err := setupRoot(root, p)
+	if err != nil {
+		return err
+	}
+	warnings, err := s.engine.Migrate(func(format string, args ...any) {
+		fmt.Printf("veto: "+format+"\n", args...)
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		fmt.Println(w)
+	}
+	fmt.Printf("migrated %s to content-addressed format\n", s.cfg.DestAbs)
+	return nil
+}
+
+func cmdPush(p *parsed) error {
+	return remoteSync(p, true)
+}
+
+func cmdPull(p *parsed) error {
+	return remoteSync(p, false)
+}
+
+func remoteSync(p *parsed, push bool) error {
+	root, err := singleRoot(p)
+	if err != nil {
+		return err
+	}
+	if len(p.positionals) == 0 {
+		return fmt.Errorf("push/pull need an rclone remote path")
+	}
+	remote := p.positionals[0]
+	s, err := setupRoot(root, p)
+	if err != nil {
+		return err
+	}
+	if err := s.store.Open(); err != nil {
+		return err
+	}
+	bin := p.value("rclone")
+	if bin == "" {
+		bin = "rclone"
+	}
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return fmt.Errorf("rclone not found (%v); install rclone or pass --rclone", err)
+	}
+	src, dst := s.cfg.DestAbs, remote
+	if !push {
+		src, dst = remote, s.cfg.DestAbs
+	}
+	cmd := exec.Command(path, "sync", src, dst)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("rclone sync %s -> %s: %w", src, dst, err)
+	}
+	fmt.Printf("%s %s -> %s\n", map[bool]string{true: "pushed", false: "pulled"}[push], src, dst)
+	return nil
+}
+
 func cmdHash(p *parsed) error {
 	if len(p.positionals) == 0 {
 		return fmt.Errorf("hash needs a file path")
@@ -891,30 +1287,6 @@ func cmdHash(p *parsed) error {
 		fmt.Printf("%s  %d  %s\n", sum, size, path)
 	}
 	return nil
-}
-
-// singleRoot resolves the root for history commands, where positional
-// arguments are command data (path filters, snapshot ids), not roots.
-func singleRoot(p *parsed) (string, error) {
-	root := "."
-	if rs := p.multi["root"]; len(rs) > 0 {
-		if len(rs) > 1 {
-			return "", fmt.Errorf("--root may be given only once for this command")
-		}
-		root = rs[0]
-	}
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve root %q: %w", root, err)
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return "", fmt.Errorf("root %s: %w", abs, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("root %s is not a directory", abs)
-	}
-	return abs, nil
 }
 
 func isHexish(s string) bool {
@@ -930,4 +1302,10 @@ func looksLikeSnapshotID(s string) bool {
 	return strings.Contains(s, "T") && strings.Contains(s, "Z")
 }
 
-func errIsNotExist(err error) bool { return errors.Is(err, os.ErrNotExist) }
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}

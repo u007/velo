@@ -2,7 +2,6 @@ package veto
 
 import (
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -113,11 +112,25 @@ func lcsOps(a, b []string) []diffOp {
 	return ops
 }
 
-// ReadSnapshotFile reads one stored file of a snapshot into memory. Callers
-// use it for bounded diff input only.
-func (s *Store) ReadSnapshotFile(id, rel string) ([]byte, error) {
+// ReadSnapshotPath reads one stored file of a snapshot into memory for a
+// bounded diff. Files over the diff cap are refused rather than buffered.
+func (s *Store) ReadSnapshotPath(id, rel string) ([]byte, error) {
 	if err := ValidateRelPath(rel); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(s.FileIn(id, rel))
+	meta, err := s.ReadMeta(id)
+	if err != nil {
+		return nil, err
+	}
+	rel = strings.Trim(rel, "/")
+	for _, ent := range meta.Entries {
+		if ent.Path != rel {
+			continue
+		}
+		if ent.Size > diffMaxBytes {
+			return nil, fmt.Errorf("%s is too large to diff (%d bytes)", rel, ent.Size)
+		}
+		return s.ReadEntryBytes(id, ent)
+	}
+	return nil, fmt.Errorf("%s has no entry %q", id, rel)
 }

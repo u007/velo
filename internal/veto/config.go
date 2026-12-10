@@ -12,28 +12,36 @@ import (
 
 // Config holds the effective settings for one watched root directory.
 type Config struct {
-	Root         string // absolute
-	Dest         string // raw value from config/flags (may be relative)
-	DestAbs      string // absolute, resolved against Root when relative
-	Interval     time.Duration
-	Retention    time.Duration
-	Workers      int
-	MaxSize      int64 // bytes; 0 = unlimited
-	IgnoreBinary bool
-	Ignores      []string // patterns from the config file
-	Includes     []string // patterns from the config file
-	ConfigPath   string   // file actually loaded ("" if none)
+	Root           string // absolute
+	Dest           string // raw value from config/flags (may be relative)
+	DestAbs        string // absolute, resolved against Root when relative
+	Interval       time.Duration
+	Retention      time.Duration
+	Workers        int
+	MaxSize        int64 // bytes; 0 = unlimited
+	IgnoreBinary   bool
+	VerifyModified bool   // re-hash files whose size+mtime match
+	WatchMode      string // "poll" or "fsnotify"
+	Encrypt        bool   // encrypt objects at rest
+	KeyFile        string // encryption key path (outside the store)
+	Ignores        []string
+	Includes       []string
+	ConfigPath     string // file actually loaded ("" if none)
 }
 
 // Overrides carries CLI flag values. Empty/nil fields leave config untouched.
 type Overrides struct {
-	Interval     string
-	Dest         string
-	Retention    string
-	Workers      *int
-	MaxSize      string
-	IgnoreBinary *bool
-	ConfigPath   string
+	Interval       string
+	Dest           string
+	Retention      string
+	Workers        *int
+	MaxSize        string
+	IgnoreBinary   *bool
+	VerifyModified *bool
+	WatchMode      string
+	Encrypt        *bool
+	KeyFile        string
+	ConfigPath     string
 }
 
 const ConfigFileName = ".vetoconf.conf"
@@ -48,6 +56,7 @@ func DefaultConfig(root string) Config {
 		Workers:      20,
 		MaxSize:      20 << 20,
 		IgnoreBinary: true,
+		WatchMode:    "poll",
 	}
 }
 
@@ -109,6 +118,18 @@ func LoadConfig(rootAbs string, ov Overrides) (Config, error) {
 	if ov.IgnoreBinary != nil {
 		cfg.IgnoreBinary = *ov.IgnoreBinary
 	}
+	if ov.VerifyModified != nil {
+		cfg.VerifyModified = *ov.VerifyModified
+	}
+	if ov.WatchMode != "" {
+		cfg.WatchMode = strings.ToLower(ov.WatchMode)
+	}
+	if ov.Encrypt != nil {
+		cfg.Encrypt = *ov.Encrypt
+	}
+	if ov.KeyFile != "" {
+		cfg.KeyFile = ov.KeyFile
+	}
 	if cfg.Interval <= 0 {
 		return cfg, fmt.Errorf("config: interval must be > 0, got %s", cfg.Interval)
 	}
@@ -132,7 +153,26 @@ func LoadConfig(rootAbs string, ov Overrides) (Config, error) {
 	if rel, err := filepath.Rel(cfg.DestAbs, rootAbs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		return cfg, fmt.Errorf("config: dest %q is a parent of the watched root; dest must be a subdirectory or a non-parent directory", cfg.Dest)
 	}
+	switch cfg.WatchMode {
+	case "poll", "fsnotify":
+	default:
+		return cfg, fmt.Errorf("config: watchMode must be \"poll\" or \"fsnotify\", got %q", cfg.WatchMode)
+	}
+	if cfg.KeyFile != "" && !filepath.IsAbs(cfg.KeyFile) {
+		cfg.KeyFile = filepath.Join(rootAbs, cfg.KeyFile)
+	}
+	if cfg.Encrypt && cfg.KeyFile != "" && pathWithin(cfg.DestAbs, cfg.KeyFile) {
+		return cfg, fmt.Errorf("config: key file %s must live outside the store %s", cfg.KeyFile, cfg.DestAbs)
+	}
 	return cfg, nil
+}
+
+func pathWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func resolveDest(rootAbs, destRaw string) string {
@@ -211,6 +251,22 @@ func (c *Config) applyKeyValue(key, value string) error {
 			return fmt.Errorf("invalid ignoreBinary %q: %w", value, err)
 		}
 		c.IgnoreBinary = b
+	case "verifymodified":
+		b, err := ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid verifyModified %q: %w", value, err)
+		}
+		c.VerifyModified = b
+	case "watchmode":
+		c.WatchMode = strings.ToLower(strings.TrimSpace(value))
+	case "encrypt":
+		b, err := ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid encrypt %q: %w", value, err)
+		}
+		c.Encrypt = b
+	case "key":
+		c.KeyFile = value
 	case "ignore":
 		c.Ignores = append(c.Ignores, SplitList(value)...)
 	case "include":

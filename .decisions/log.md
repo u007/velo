@@ -30,3 +30,28 @@ Scope answers, recorded verbatim as selected:
   equality of identical files — documented trade-off for dedup.
 - **Remote:** shell out to `rclone` for `veto push` / `veto pull`; fail
   loudly if `rclone` is missing.
+
+### fsnotify rules (approved 2026-12-10, applied in t24)
+
+1. Apply the ignore filter before adding watches; never watch ignored dirs
+   or anything under dest.
+2. One watcher per process for all roots (inotify max_user_instances ~128).
+3. Strict failure on watch-limit errors: Linux ENOSPC (inotify
+   max_user_watches) and EMFILE (ulimit -n) exit with an error naming the
+   limit to raise.
+4. On `fsnotify.ErrEventOverflow`, log a warning and run a full scan.
+5. macOS kqueue costs one fd per watched file and dir; polling stays the
+   default there and fsnotify is opt-in, with the fd cost documented.
+6. README documents that network mounts (NFS/SMB) and some container mounts
+   deliver no events; use polling there.
+7. Test that watcher registration never includes dest or ignored dirs.
+
+Implementation note: events only trigger the same full scan polling uses, so
+atomic saves and renames need no special handling.
+
+Rule 1 exception (recorded): an ignored directory is watched only when an
+anchored negation or an include may match beneath it (`Filter.MayDescend`),
+because snapshot scanning itself descends there. Without that exception a
+re-included file inside an ignored directory would never be seen by the
+watcher. All other ignored directories and everything under dest are never
+watched.

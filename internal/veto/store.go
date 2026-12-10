@@ -10,11 +10,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // SnapshotIDLayout is the on-disk snapshot id format (UTC, lexically sortable).
 const SnapshotIDLayout = "20060102T150405.000Z"
+
+// Store formats: 1 = per-snapshot mirror tree (read-only legacy), 2 =
+// content-addressed objects plus manifests.
+const (
+	FormatLegacy = 1
+	FormatCAS    = 2
+)
 
 // Entry is one file recorded in a snapshot manifest.
 type Entry struct {
@@ -29,6 +37,7 @@ type Entry struct {
 // Meta is a snapshot manifest.
 type Meta struct {
 	ID        string    `json:"id"`
+	Format    int       `json:"format"`
 	CreatedAt time.Time `json:"createdAt"`
 	Root      string    `json:"root"`
 	Added     []string  `json:"added"`
@@ -37,62 +46,202 @@ type Meta struct {
 	Entries   []Entry   `json:"entries"`
 }
 
+// FormatInfo is the store-level format descriptor.
+type FormatInfo struct {
+	Format    int  `json:"format"`
+	Encrypted bool `json:"encrypted"`
+}
+
+// Tag is a human label pointing at one snapshot.
+type Tag struct {
+	Snapshot  string    `json:"snapshot"`
+	Message   string    `json:"message,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type tagFile struct {
+	Tags map[string]Tag `json:"tags"`
+}
+
 // Store is the backup destination for one watched root.
 type Store struct {
 	Root string
 	Dir  string
+
+	format    int
+	codec     *Codec
+	link      func(src, dst string) error
+	probeOnce sync.Once
+	probeErr  error
+	tagsMu    sync.Mutex
 }
 
-// NewStore builds a Store for root backed by dest.
+// NewStore builds a Store for root backed by dest. The link function is
+// injectable so tests can force the hardlink-limit path.
 func NewStore(root, dest string) *Store {
-	return &Store{Root: root, Dir: dest}
+	return &Store{Root: root, Dir: dest, link: os.Link}
+}
+
+// SetCodec installs the plain or encrypted codec before the store is used.
+func (s *Store) SetCodec(c *Codec) {
+	if c == nil {
+		c = PlainCodec()
+	}
+	s.codec = c
+}
+
+func (s *Store) codecOrPlain() *Codec {
+	if s.codec != nil {
+		return s.codec
+	}
+	return PlainCodec()
 }
 
 func (s *Store) SnapshotsDir() string { return filepath.Join(s.Dir, "snapshots") }
 func (s *Store) MetaDir() string      { return filepath.Join(s.Dir, "meta") }
-func (s *Store) SnapshotPath(id string) string {
-	return filepath.Join(s.SnapshotsDir(), id)
-}
-func (s *Store) MetaPath(id string) string { return filepath.Join(s.MetaDir(), id+".json") }
-func (s *Store) LastPath() string          { return filepath.Join(s.Dir, "LAST") }
-func (s *Store) LockPath() string          { return filepath.Join(s.Dir, ".lock") }
+func (s *Store) ObjectsDir() string   { return filepath.Join(s.Dir, "objects") }
+func (s *Store) FormatPath() string   { return filepath.Join(s.Dir, "FORMAT") }
+func (s *Store) TagsPath() string     { return filepath.Join(s.Dir, "tags.json") }
+func (s *Store) LastPath() string     { return filepath.Join(s.Dir, "LAST") }
+func (s *Store) LockPath() string     { return filepath.Join(s.Dir, ".lock") }
+
+func (s *Store) SnapshotPath(id string) string { return filepath.Join(s.SnapshotsDir(), id) }
+func (s *Store) MetaPath(id string) string     { return filepath.Join(s.MetaDir(), id+".json") }
 func (s *Store) FileIn(id, rel string) string {
 	return filepath.Join(s.SnapshotPath(id), filepath.FromSlash(rel))
 }
+func (s *Store) ObjectPath(oid string) string {
+	if len(oid) < 2 {
+		return filepath.Join(s.ObjectsDir(), oid)
+	}
+	return filepath.Join(s.ObjectsDir(), oid[:2], oid)
+}
 
-// Ensure creates the store layout, verifies hardlink support, and cleans any
-// stale temp directories left by a crash. It is idempotent.
+// Format reports the store format discovered by Ensure (1 or 2).
+func (s *Store) Format() int { return s.format }
+
+// Encrypted reports whether the store's objects are encrypted.
+func (s *Store) Encrypted() bool { return s.codecOrPlain().Encrypted() }
+
+// ReadFormat inspects a destination directory without creating anything.
+func ReadFormat(dir string) (FormatInfo, bool, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "FORMAT"))
+	if err == nil {
+		var fi FormatInfo
+		if err := json.Unmarshal(data, &fi); err != nil {
+			return fi, true, fmt.Errorf("parse %s: %w", filepath.Join(dir, "FORMAT"), err)
+		}
+		return fi, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return FormatInfo{}, false, fmt.Errorf("read FORMAT: %w", err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "snapshots")); err == nil && st.IsDir() {
+		return FormatInfo{Format: FormatLegacy}, true, nil
+	}
+	return FormatInfo{}, false, nil
+}
+
+// Ensure prepares the store. Existing format-1 stores must be migrated first.
 func (s *Store) Ensure() error {
-	for _, dir := range []string{s.Dir, s.SnapshotsDir(), s.MetaDir()} {
+	for _, dir := range []string{s.Dir, s.MetaDir(), s.ObjectsDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create store dir %s: %w", dir, err)
 		}
 	}
-	if err := CheckHardlinkSupport(s.Dir); err != nil {
+	fi, exists, err := ReadFormat(s.Dir)
+	if err != nil {
 		return err
 	}
-	return s.cleanTempDirs()
+	switch {
+	case !exists:
+		s.format = FormatCAS
+		if err := s.writeFormat(); err != nil {
+			return err
+		}
+	case fi.Format == FormatLegacy:
+		s.format = FormatLegacy
+		return fmt.Errorf("store %s uses the legacy mirror layout; run 'veto migrate' to convert it to the content-addressed format", s.Dir)
+	case fi.Format == FormatCAS:
+		s.format = FormatCAS
+		if fi.Encrypted != s.Encrypted() {
+			return fmt.Errorf("store %s is %s but this run is %s; pass the matching key/config",
+				s.Dir, encWord(fi.Encrypted), encWord(s.Encrypted()))
+		}
+	default:
+		return fmt.Errorf("store %s has unknown format %d", s.Dir, fi.Format)
+	}
+	s.probeOnce.Do(func() { s.probeErr = CheckHardlinkSupport(s.Dir) })
+	if s.probeErr != nil {
+		return s.probeErr
+	}
+	return s.cleanTempFiles()
 }
 
-func (s *Store) cleanTempDirs() error {
-	entries, err := os.ReadDir(s.SnapshotsDir())
+// Open attaches to an existing store without creating or probing anything.
+func (s *Store) Open() error {
+	fi, exists, err := ReadFormat(s.Dir)
 	if err != nil {
-		return fmt.Errorf("read snapshots dir: %w", err)
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("no store at %s; run 'veto init' first", s.Dir)
+	}
+	s.format = fi.Format
+	if fi.Encrypted != s.Encrypted() {
+		return fmt.Errorf("store %s is %s but this run is %s; pass the matching key/config",
+			s.Dir, encWord(fi.Encrypted), encWord(s.Encrypted()))
+	}
+	return nil
+}
+
+func encWord(b bool) string {
+	if b {
+		return "encrypted"
+	}
+	return "unencrypted"
+}
+
+func (s *Store) writeFormat() error {
+	fi := FormatInfo{Format: FormatCAS, Encrypted: s.Encrypted()}
+	data, err := json.Marshal(fi)
+	if err != nil {
+		return fmt.Errorf("encode FORMAT: %w", err)
+	}
+	return writeFileAtomic(s.FormatPath(), append(data, '\n'), 0o644)
+}
+
+func (s *Store) cleanTempFiles() error {
+	entries, err := os.ReadDir(s.ObjectsDir())
+	if err != nil {
+		return fmt.Errorf("read objects dir: %w", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".tmp-") {
-			p := filepath.Join(s.SnapshotsDir(), e.Name())
-			if err := os.RemoveAll(p); err != nil {
-				return fmt.Errorf("remove stale temp dir %s: %w", p, err)
+		if !e.IsDir() {
+			if strings.HasPrefix(e.Name(), ".tmp-") {
+				if err := os.Remove(filepath.Join(s.ObjectsDir(), e.Name())); err != nil {
+					return fmt.Errorf("remove stale temp %s: %w", e.Name(), err)
+				}
+			}
+			continue
+		}
+		sub := filepath.Join(s.ObjectsDir(), e.Name())
+		subEntries, err := os.ReadDir(sub)
+		if err != nil {
+			return fmt.Errorf("read objects dir %s: %w", sub, err)
+		}
+		for _, se := range subEntries {
+			if strings.HasPrefix(se.Name(), ".tmp-") {
+				if err := os.Remove(filepath.Join(sub, se.Name())); err != nil {
+					return fmt.Errorf("remove stale temp %s: %w", se.Name(), err)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// CheckHardlinkSupport writes a probe file in dir and hardlinks it; the probe
-// files are removed afterwards. A filesystem without hardlink support fails
-// loudly instead of silently degrading to copies.
+// CheckHardlinkSupport writes a probe file in dir and hardlinks it.
 func CheckHardlinkSupport(dir string) error {
 	f, err := os.CreateTemp(dir, ".hardlink-probe-*")
 	if err != nil {
@@ -117,7 +266,7 @@ func CheckHardlinkSupport(dir string) error {
 // LastID returns the latest snapshot id, or "" when the store is empty.
 func (s *Store) LastID() (string, error) {
 	data, err := os.ReadFile(s.LastPath())
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
@@ -131,18 +280,19 @@ func (s *Store) SetLastID(id string) error {
 	return writeFileAtomic(s.LastPath(), []byte(id+"\n"), 0o644)
 }
 
-// ListIDs returns snapshot ids newest first.
+// ListIDs returns snapshot ids newest first, from the meta directory (both
+// formats keep manifests there).
 func (s *Store) ListIDs() ([]string, error) {
-	entries, err := os.ReadDir(s.SnapshotsDir())
+	entries, err := os.ReadDir(s.MetaDir())
 	if err != nil {
-		return nil, fmt.Errorf("read snapshots dir: %w", err)
+		return nil, fmt.Errorf("read meta dir: %w", err)
 	}
 	var ids []string
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		ids = append(ids, e.Name())
+		ids = append(ids, strings.TrimSuffix(e.Name(), ".json"))
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
 	return ids, nil
@@ -158,6 +308,9 @@ func (s *Store) ReadMeta(id string) (Meta, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return m, fmt.Errorf("parse meta %s: %w", id, err)
 	}
+	if m.Format == 0 {
+		m.Format = FormatLegacy
+	}
 	return m, nil
 }
 
@@ -166,12 +319,88 @@ func (s *Store) WriteMeta(m Meta) error {
 	if err := os.MkdirAll(s.MetaDir(), 0o755); err != nil {
 		return fmt.Errorf("create meta dir: %w", err)
 	}
+	if m.Format == 0 {
+		m.Format = FormatCAS
+	}
 	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Path < m.Entries[j].Path })
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode meta %s: %w", m.ID, err)
 	}
 	return writeFileAtomic(s.MetaPath(m.ID), append(data, '\n'), 0o644)
+}
+
+// ReadTags loads the tag table (empty when absent).
+func (s *Store) ReadTags() (map[string]Tag, error) {
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+	return s.readTagsLocked()
+}
+
+func (s *Store) readTagsLocked() (map[string]Tag, error) {
+	data, err := os.ReadFile(s.TagsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]Tag{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read tags: %w", err)
+	}
+	var tf tagFile
+	if err := json.Unmarshal(data, &tf); err != nil {
+		return nil, fmt.Errorf("parse tags: %w", err)
+	}
+	if tf.Tags == nil {
+		tf.Tags = map[string]Tag{}
+	}
+	return tf.Tags, nil
+}
+
+// WriteTags atomically replaces the tag table.
+func (s *Store) WriteTags(tags map[string]Tag) error {
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+	return s.writeTagsLocked(tags)
+}
+
+func (s *Store) writeTagsLocked(tags map[string]Tag) error {
+	if tags == nil {
+		tags = map[string]Tag{}
+	}
+	data, err := json.MarshalIndent(tagFile{Tags: tags}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode tags: %w", err)
+	}
+	return writeFileAtomic(s.TagsPath(), append(data, '\n'), 0o644)
+}
+
+// SetTag writes one tag pointing at snapshot id.
+func (s *Store) SetTag(name, snapID, message string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("tag name must not be empty")
+	}
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+	tags, err := s.readTagsLocked()
+	if err != nil {
+		return err
+	}
+	tags[name] = Tag{Snapshot: snapID, Message: message, CreatedAt: time.Now().UTC()}
+	return s.writeTagsLocked(tags)
+}
+
+// DeleteTag removes one tag.
+func (s *Store) DeleteTag(name string) error {
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+	tags, err := s.readTagsLocked()
+	if err != nil {
+		return err
+	}
+	if _, ok := tags[name]; !ok {
+		return fmt.Errorf("no such tag %q", name)
+	}
+	delete(tags, name)
+	return s.writeTagsLocked(tags)
 }
 
 // NewSnapshotID returns a unique UTC timestamp id, suffixing -1, -2... when
@@ -220,8 +449,7 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// ValidateRelPath rejects absolute paths and any ".." segment so a hand-edited
-// manifest or a user argument cannot escape the root.
+// ValidateRelPath rejects absolute paths and any ".." segment.
 func ValidateRelPath(rel string) error {
 	if rel == "" {
 		return fmt.Errorf("empty path")
@@ -237,5 +465,4 @@ func ValidateRelPath(rel string) error {
 }
 
 func errIsNotExist(err error) bool { return errors.Is(err, os.ErrNotExist) }
-
-func errIsEOF(err error) bool { return errors.Is(err, io.EOF) }
+func errIsEOF(err error) bool      { return errors.Is(err, io.EOF) }
