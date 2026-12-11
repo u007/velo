@@ -218,7 +218,7 @@ func FormatLogBlock(m Meta, tags []string, renames map[string]string, w *bufio.W
 	if _, err := fmt.Fprintf(w, "snapshot %s\n", m.ID); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "Date:   %s\n", m.CreatedAt.Format(time.RFC3339)); err != nil {
+	if _, err := fmt.Fprintf(w, "Date:   %s\n", FormatSnapshotTime(m.CreatedAt)); err != nil {
 		return err
 	}
 	if len(tags) > 0 {
@@ -252,7 +252,7 @@ func FormatLogOneline(m Meta, tags []string) string {
 		prefix = "(" + strings.Join(tags, ", ") + ") "
 	}
 	return fmt.Sprintf("%s%s %s +%d ~%d -%d",
-		prefix, shortID(m.ID), m.CreatedAt.Format("2006-01-02 15:04:05"),
+		prefix, shortID(m.ID), FormatSnapshotTime(m.CreatedAt),
 		len(m.Added), len(m.Modified), len(m.Deleted))
 }
 
@@ -309,4 +309,20 @@ func parseI64(s string) (int64, error) {
 		return 0, fmt.Errorf("not a number: %q", s)
 	}
 	return v, nil
+}
+
+// FormatSnapshotTime renders a snapshot creation time in one consistent,
+// human-readable local form.
+func FormatSnapshotTime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04:05 -0700")
+}
+
+// SnapshotLabel renders a snapshot id together with its creation time. The
+// time is cosmetic, so an id that does not parse is shown bare.
+func SnapshotLabel(id string) string {
+	t, err := SnapshotTime(id)
+	if err != nil {
+		return id
+	}
+	return id + " (" + FormatSnapshotTime(t) + ")"
 }

@@ -49,3 +49,5 @@ are complete; these remain.
   collected by `gc`/`prune` after the 10-minute grace window. A second Ctrl-C
   exits 130, which is safe because
   locks are `flock`s released by the OS and all writes are temp+rename.
+
+- [ ] Daemon log rotation, and a process-identity check before `daemon stop` signals a pid (a recycled pid could match). daemon.pid and daemon.log live in the store and are excluded from rclone sync.

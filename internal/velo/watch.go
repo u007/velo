@@ -116,7 +116,7 @@ func runSnapshotOnce(eng *Engine, cfg Config, filter *Filter, stop <-chan struct
 		return err
 	}
 	if res.Created {
-		logf("snapshot %s: +%d ~%d -%d", res.ID, len(res.Added), len(res.Modified), len(res.Deleted))
+		logf("snapshot %s: +%d ~%d -%d", SnapshotLabel(res.ID), len(res.Added), len(res.Modified), len(res.Deleted))
 	}
 	return nil
 }

@@ -207,3 +207,22 @@ func TestManifestIsCompressed(t *testing.T) {
 		t.Errorf("round trip content = %q", got)
 	}
 }
+
+func TestFormatSnapshotTime(t *testing.T) {
+	in := time.Date(2026, 12, 11, 19, 5, 20, 0, time.UTC)
+	got := FormatSnapshotTime(in)
+	want := in.Local().Format("2006-01-02 15:04:05 -0700")
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestSnapshotLabel(t *testing.T) {
+	label := SnapshotLabel("20261211T190520.000Z")
+	if !strings.Contains(label, "20261211T190520.000Z (") {
+		t.Fatalf("label missing id and time: %s", label)
+	}
+	if got := SnapshotLabel("not-a-snapshot"); got != "not-a-snapshot" {
+		t.Fatalf("bad id should stay bare, got %q", got)
+	}
+}

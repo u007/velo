@@ -110,7 +110,7 @@ func TestRcloneCheckRunsOneWay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "check\n--one-way\n--exclude\n.lock\n--exclude\n.write.lock\n/local\nremote:b\n"
+	want := "check\n--one-way\n--exclude\n.lock\n--exclude\n.write.lock\n--exclude\ndaemon.pid\n--exclude\ndaemon.log\n/local\nremote:b\n"
 	if string(got) != want {
 		t.Fatalf("rclone args = %q, want %q", got, want)
 	}

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -37,6 +38,7 @@ Usage: velo <command> [flags] [paths...]
 Commands:
   init      Create the store and .veloconf.conf template
   watch     Poll or fsnotify-watch the directory (default)
+  daemon    Run watch as a background daemon (start/stop/status)
   once      Take one snapshot now (no change -> no snapshot)
   status    Show pending changes vs the latest snapshot
   list      List snapshots (newest first)
@@ -232,6 +234,8 @@ func run(args []string) error {
 		return cmdInit(p)
 	case "watch":
 		return cmdWatch(p)
+	case "daemon":
+		return cmdDaemon(p)
 	case "once", "snapshot":
 		return cmdOnce(p)
 	case "status":
@@ -595,9 +599,9 @@ func cmdOnce(p *parsed) error {
 			return err
 		}
 		if res.Created {
-			fmt.Printf("snapshot %s: +%d ~%d -%d\n", res.ID, len(res.Added), len(res.Modified), len(res.Deleted))
+			fmt.Printf("snapshot %s: +%d ~%d -%d\n", velo.SnapshotLabel(res.ID), len(res.Added), len(res.Modified), len(res.Deleted))
 		} else {
-			fmt.Printf("no changes since %s\n", res.ID)
+			fmt.Printf("no changes since %s\n", velo.SnapshotLabel(res.ID))
 		}
 	}
 	return nil
@@ -628,7 +632,7 @@ func cmdStatus(p *parsed) error {
 			if last == "" {
 				fmt.Printf("root:    %s\nstore:   %s\nsnapshot: (none)\n", s.cfg.Root, s.cfg.DestAbs)
 			} else {
-				fmt.Printf("root:    %s\nstore:   %s\nsnapshot: %s\n", s.cfg.Root, s.cfg.DestAbs, last)
+				fmt.Printf("root:    %s\nstore:   %s\nsnapshot: %s\n", s.cfg.Root, s.cfg.DestAbs, velo.SnapshotLabel(last))
 			}
 		}
 		w := bufio.NewWriter(os.Stdout)
@@ -675,7 +679,7 @@ func cmdList(p *parsed) error {
 		if len(info.Tags) > 0 {
 			tags = " [" + strings.Join(info.Tags, ",") + "]"
 		}
-		fmt.Printf("%s  %s  +%d ~%d -%d%s\n", info.Meta.ID, info.Meta.CreatedAt.Format(time.RFC3339),
+		fmt.Printf("%s  %s  +%d ~%d -%d%s\n", info.Meta.ID, velo.FormatSnapshotTime(info.Meta.CreatedAt),
 			len(info.Meta.Added), len(info.Meta.Modified), len(info.Meta.Deleted), tags)
 	}
 	return nil
@@ -1224,10 +1228,11 @@ func cmdTag(p *parsed) error {
 		sortStrings(names)
 		for _, n := range names {
 			t := tags[n]
+			label := velo.SnapshotLabel(t.Snapshot)
 			if t.Message != "" {
-				fmt.Printf("%s  %s  %s\n", n, t.Snapshot, t.Message)
+				fmt.Printf("%s  %s  %s\n", n, label, t.Message)
 			} else {
-				fmt.Printf("%s  %s\n", n, t.Snapshot)
+				fmt.Printf("%s  %s\n", n, label)
 			}
 		}
 		return nil
@@ -1383,7 +1388,7 @@ func remoteSync(p *parsed, push bool) error {
 	if !push {
 		src, dst = remote, s.cfg.DestAbs
 	}
-	if err := runRclone(path, os.Stdout, os.Stderr, "sync", src, dst); err != nil {
+	if err := runRclone(path, os.Stdout, os.Stderr, "sync", "--exclude", "daemon.pid", "--exclude", "daemon.log", src, dst); err != nil {
 		return fmt.Errorf("rclone sync %s -> %s: %w", src, dst, err)
 	}
 	fmt.Printf("%s %s -> %s\n", map[bool]string{true: "pushed", false: "pulled"}[push], src, dst)
@@ -1399,7 +1404,7 @@ func remoteSync(p *parsed, push bool) error {
 // rcloneCheck compares source and destination after a sync. The store's lock
 // files carry no content and may be created at any time, so they are ignored.
 func rcloneCheck(bin, src, dst string, stdout, stderr io.Writer) error {
-	if err := runRclone(bin, stdout, stderr, "check", "--one-way", "--exclude", ".lock", "--exclude", ".write.lock", src, dst); err != nil {
+	if err := runRclone(bin, stdout, stderr, "check", "--one-way", "--exclude", ".lock", "--exclude", ".write.lock", "--exclude", "daemon.pid", "--exclude", "daemon.log", src, dst); err != nil {
 		return fmt.Errorf("rclone check %s -> %s failed: %w", src, dst, err)
 	}
 	return nil
@@ -1446,4 +1451,162 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+func cmdDaemon(p *parsed) error {
+	if runtime.GOOS == "windows" {
+		return fmt.Errorf("daemon is not supported on windows")
+	}
+	if len(p.positionals) > 0 {
+		switch p.positionals[0] {
+		case "stop":
+			return cmdDaemonStop(p)
+		case "status":
+			return cmdDaemonStatus(p)
+		}
+	}
+	pidPath, logPath, err := daemonFiles(p)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(pidPath), 0o700); err != nil {
+		return err
+	}
+	if pid, ok := readDaemonPid(pidPath); ok {
+		return fmt.Errorf("velo daemon already running (pid %d)", pid)
+	}
+	// Claim the pid file atomically with our own pid, so a concurrent start fails.
+	_ = os.Remove(pidPath) // stale: readDaemonPid found no live process
+	claim, err := os.OpenFile(pidPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("another velo daemon start is in progress: %w", err)
+	}
+	fmt.Fprintf(claim, "%d\n", os.Getpid())
+	claim.Close()
+	started := false
+	defer func() {
+		if !started {
+			_ = os.Remove(pidPath)
+		}
+	}()
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	// The child is plain `watch` with the same arguments, detached from the terminal.
+	cmd := exec.Command(exe, append([]string{"watch"}, os.Args[2:]...)...)
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	detachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		return fmt.Errorf("velo daemon exited at startup (%v); see %s", err, logPath)
+	case <-time.After(time.Second):
+	}
+	pid := cmd.Process.Pid
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		_ = cmd.Process.Kill()
+		return err
+	}
+	started = true
+	fmt.Printf("started velo daemon (pid %d), logs %s\n", pid, logPath)
+	return nil
+}
+
+func cmdDaemonStop(p *parsed) error {
+	p.positionals = p.positionals[1:]
+	pidPath, _, err := daemonFiles(p)
+	if err != nil {
+		return err
+	}
+	pid, ok := readDaemonPid(pidPath)
+	if !ok {
+		fmt.Println("velo daemon: not running")
+		return nil
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stop velo daemon (pid %d): %w", pid, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			_ = os.Remove(pidPath)
+			fmt.Printf("stopped velo daemon (pid %d)\n", pid)
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("velo daemon (pid %d) did not stop", pid)
+}
+
+func cmdDaemonStatus(p *parsed) error {
+	p.positionals = p.positionals[1:]
+	pidPath, logPath, err := daemonFiles(p)
+	if err != nil {
+		return err
+	}
+	pid, ok := readDaemonPid(pidPath)
+	if !ok {
+		fmt.Println("velo daemon: not running")
+		return nil
+	}
+	fmt.Printf("velo daemon: running (pid %d), logs %s\n", pid, logPath)
+	return nil
+}
+
+// readDaemonPid returns the pid in the pid file when that process is alive.
+// A missing, unparsable or dead entry is stale: the file is removed.
+func readDaemonPid(pidPath string) (int, bool) {
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 || !processAlive(pid) {
+		_ = os.Remove(pidPath)
+		return 0, false
+	}
+	return pid, true
+}
+
+// daemonFiles resolves the pid and log paths from config alone, so stop and
+// status work without opening the store or holding the encryption key.
+func daemonFiles(p *parsed) (string, string, error) {
+	roots, err := rootsFrom(p)
+	if err != nil {
+		return "", "", err
+	}
+	cfg, err := velo.LoadConfig(roots[0], overridesFrom(p))
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Join(cfg.DestAbs, "daemon.pid"), filepath.Join(cfg.DestAbs, "daemon.log"), nil
+}
+
+// processAlive uses signal 0, which can match a recycled pid after the original
+// process exits; callers treat a stale pid file as not running only after this check.
+func processAlive(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		return false
+	}
+	return true
 }

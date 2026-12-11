@@ -35,6 +35,7 @@ to an rclone remote.
 |---|---|
 | `init [path...]` | Create the store and a `.veloconf.conf` template, and make the store owner-only. Idempotent. |
 | `watch [path...]` | Poll or fsnotify-watch and snapshot until interrupted (default). Ctrl-C stops after the current pass; a second Ctrl-C exits immediately. |
+| `daemon [path...]` | Run `watch` in the background (start). `daemon stop`, `daemon status` manage it. |
 | `once [path...]` | One scan and snapshot. No changes means no new snapshot. |
 | `status [--short] [path]` | Pending A/M/D changes versus the latest snapshot. |
 | `list [--short] [--limit N] [--skip N]` | Snapshots newest first, with tags. |
