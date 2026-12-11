@@ -20,9 +20,18 @@ type Fingerprint struct {
 // as their target's metadata; symlinks to directories, FIFOs, sockets and
 // devices are skipped with a warning. Directories are not entries.
 func Scan(root string, f *Filter) (map[string]Fingerprint, []string, error) {
+	return ScanStoppable(root, f, nil)
+}
+
+// ScanStoppable is Scan with cancellation: a closed stop aborts the walk and
+// returns ErrInterrupted.
+func ScanStoppable(root string, f *Filter, stop <-chan struct{}) (map[string]Fingerprint, []string, error) {
 	out := make(map[string]Fingerprint)
 	var warnings []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if stopped(stop) {
+			return ErrInterrupted
+		}
 		if walkErr != nil {
 			// An unreadable entry must not abort a whole snapshot; record it.
 			warnings = append(warnings, fmt.Sprintf("scan %s: %v", path, walkErr))

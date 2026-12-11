@@ -106,8 +106,12 @@ func WatchMulti(targets []WatchTarget, stop <-chan struct{}, logf func(string, .
 	return fsErr
 }
 
-func runSnapshotOnce(eng *Engine, cfg Config, filter *Filter, logf func(string, ...any)) error {
-	res, err := eng.Snapshot(SnapshotOptions{Config: cfg, Filter: filter, Logf: logf})
+func runSnapshotOnce(eng *Engine, cfg Config, filter *Filter, stop <-chan struct{}, logf func(string, ...any)) error {
+	res, err := eng.Snapshot(SnapshotOptions{Config: cfg, Filter: filter, Stop: stop, Logf: logf})
+	if errors.Is(err, ErrInterrupted) {
+		logf("snapshot interrupted (%s); stopping", cfg.Root)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -118,7 +122,7 @@ func runSnapshotOnce(eng *Engine, cfg Config, filter *Filter, logf func(string, 
 }
 
 func watchPollLoop(t WatchTarget, stop <-chan struct{}, logf func(string, ...any)) error {
-	if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, logf); err != nil {
+	if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, stop, logf); err != nil {
 		logf("snapshot error (%s): %v", t.Config.Root, err)
 	}
 	ticker := time.NewTicker(t.Config.Interval)
@@ -128,7 +132,7 @@ func watchPollLoop(t WatchTarget, stop <-chan struct{}, logf func(string, ...any
 		case <-stop:
 			return nil
 		case <-ticker.C:
-			if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, logf); err != nil {
+			if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, stop, logf); err != nil {
 				logf("snapshot error (%s): %v", t.Config.Root, err)
 			}
 		}
@@ -162,7 +166,7 @@ func watchFSMulti(targets []WatchTarget, idx []int, done <-chan struct{}, logf f
 	runAll := func() {
 		for _, i := range idx {
 			t := targets[i]
-			if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, logf); err != nil {
+			if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, done, logf); err != nil {
 				logf("snapshot error (%s): %v", t.Config.Root, err)
 			}
 		}

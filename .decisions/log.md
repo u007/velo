@@ -66,3 +66,19 @@ watched.
   extra protection.
 - `push`/`pull --verify` runs `rclone check --one-way` after sync, excluding
   `.lock`/`.write.lock`; any mismatch exits non-zero.
+
+## 2026-12-11: Ctrl-C during watch
+
+- `watch` used to turn only the first SIGINT into a graceful stop, and its
+  handler goroutine then exited, so later Ctrl-Cs did nothing while a long
+  snapshot pass kept running.
+- The first SIGINT now closes the stop channel and the pass observes it while
+  scanning and between files. An interrupted pass writes no manifest; objects
+  already stored stay unreferenced and `gc`/`prune` collect them after the
+  usual 10-minute grace window.
+- A second SIGINT prints a notice and exits 130 immediately. This is safe:
+  store locks are `flock`s (released by the OS on exit) and every write goes
+  through temp+rename, so nothing is left half-written.
+- A stop lands between files, not inside one file copy; a very large single
+  file finishes copying before the pass aborts, so the forced exit stays the
+  escape hatch. Tracked in TODO.md.

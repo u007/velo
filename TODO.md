@@ -23,6 +23,9 @@ are complete; these remain.
       dangling tags can overwrite a tag write. Have tag writes take the same
       lock.
 - [ ] Compression of large text objects before encryption (not requested).
+- [ ] Ctrl-C granularity mid-copy: a stop is checked between files, so copying
+      one very large file finishes before the pass aborts. A second Ctrl-C
+      exits immediately in the meantime.
 
 ## Decisions recorded
 
@@ -40,3 +43,9 @@ are complete; these remain.
   scan; polling remains the default on every platform.
 - 2026-12-10: multi-root keeps one store per root (no shared-dest namespacing).
 - 2026-12-10: `.veloignore` is never snapshotted; `.veloconf.conf` is.
+- 2026-12-11: `watch` handles SIGINT mid-pass. Snapshot passes take a stop
+  channel, check it while scanning and while storing files, and an interrupted
+  pass writes no manifest; objects it already stored stay unreferenced and are
+  collected by `gc`/`prune` after the 10-minute grace window. A second Ctrl-C
+  exits 130, which is safe because
+  locks are `flock`s released by the OS and all writes are temp+rename.

@@ -532,6 +532,24 @@ func cmdInit(p *parsed) error {
 	return nil
 }
 
+// installStopHandler turns the first interrupt into a graceful stop and the
+// second into an immediate exit. A snapshot pass over a large tree can run for
+// minutes; the pass observes stop, but a forced exit stays available.
+func installStopHandler(sig <-chan os.Signal, stop chan struct{}, out io.Writer, exit func(int)) {
+	go func() {
+		if _, ok := <-sig; !ok {
+			return
+		}
+		fmt.Fprintln(out, "velo: stopping after the current snapshot; press Ctrl-C again to exit immediately")
+		close(stop)
+		if _, ok := <-sig; !ok {
+			return
+		}
+		fmt.Fprintln(out, "velo: second interrupt; exiting now")
+		exit(130)
+	}()
+}
+
 func cmdWatch(p *parsed) error {
 	roots, err := rootsFrom(p)
 	if err != nil {
@@ -548,12 +566,10 @@ func cmdWatch(p *parsed) error {
 			s.cfg.Root, s.cfg.DestAbs, s.cfg.WatchMode, s.cfg.Interval, s.cfg.Retention)
 	}
 	stop := make(chan struct{})
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sig
-		close(stop)
-	}()
+	defer signal.Stop(sig)
+	installStopHandler(sig, stop, os.Stderr, os.Exit)
 	logf := func(format string, args ...any) {
 		fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 	}

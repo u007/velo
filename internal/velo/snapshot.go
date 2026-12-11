@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,11 +27,29 @@ func putCopyBuf(b *[]byte) { copyBufPool.Put(b) }
 // collected before its manifest lands.
 const gcGrace = 10 * time.Minute
 
+// ErrInterrupted reports a snapshot pass aborted by its stop channel. No
+// manifest is written for an interrupted pass.
+var ErrInterrupted = errors.New("snapshot interrupted")
+
+// stopped reports whether stop is closed; a nil stop never stops.
+func stopped(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // SnapshotOptions carries everything one snapshot pass needs.
 type SnapshotOptions struct {
 	Config Config
 	Filter *Filter
 	Now    time.Time
+	Stop   <-chan struct{}
 	Logf   func(format string, args ...any)
 }
 
@@ -101,7 +120,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		return res, err
 	}
 
-	scanned, warnings, err := Scan(opts.Config.Root, opts.Filter)
+	scanned, warnings, err := ScanStoppable(opts.Config.Root, opts.Filter, opts.Stop)
 	if err != nil {
 		return res, err
 	}
@@ -163,6 +182,7 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 
 	jobs := make(chan int)
 	var wg sync.WaitGroup
+	var cancelled atomic.Bool
 	workers := opts.Config.Workers
 	if workers < 1 {
 		workers = 1
@@ -172,6 +192,10 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
+				if stopped(opts.Stop) {
+					cancelled.Store(true)
+					continue
+				}
 				rel := paths[i]
 				src := filepath.Join(opts.Config.Root, filepath.FromSlash(rel))
 				prevEnt, hadPrev := prevEntries[rel]
@@ -191,6 +215,9 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	}
 	close(jobs)
 	wg.Wait()
+	if cancelled.Load() {
+		return res, ErrInterrupted
+	}
 
 	if len(skips) > 0 {
 		reasons := make([]string, 0, len(skips))
