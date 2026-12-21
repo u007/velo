@@ -115,19 +115,26 @@ include        = .env,.env.*,dist/keep.txt
 List values split on commas outside double quotes. Inside quotes, `\"`, `\\`
 and `\,` are escapes, so paths with spaces or commas survive.
 
-`.veloignore` in the root adds further ignore patterns (gitignore subset). The
-ignore file itself is never snapshotted; `.veloconf.conf` is.
+`.veloignore` in the root adds further ignore patterns (gitignore subset).
+`.gitignore` files are read from the root and from every subdirectory;
+nested `.gitignore` patterns only match paths under their own directory.
+`.veloignore` is never snapshotted; `.gitignore` is project content and is
+backed up like any other file. `.veloconf.conf` is snapshotted.
 
 ## FILTERING
 
-Evaluation order: built-in defaults, `.veloignore`, config `ignore`, CLI
-`--ignore`. The last matching pattern wins; `!pattern` negates. Explicit
-`--include` always wins, including over the size and binary gates.
+Evaluation order: built-in defaults, `.gitignore` (root then nested),
+built-in `.env` negations, built-in `.env/` folder ignores, `.veloignore`,
+config `ignore`, CLI `--ignore`. The last matching pattern wins; `!pattern`
+negates. Explicit `--include` always wins, including over the size and binary
+gates.
 
 - no slash: matches a basename at any depth
 - a slash: anchored to the root (`/build` too)
 - trailing `/`: directories only
 - globs: `* ? [...]`, and `**` across segments
+- backslash escapes: `\#` literal hash, `\!` literal bang, `\ ` literal
+  space, `\\` literal backslash
 
 Default ignores include `.git/ .hg/ .svn/ .idea/ node_modules/ dist/ build/
 target/ .next/ .nuxt/ .turbo/ .cache/ coverage/ __pycache__/ .pytest_cache/
@@ -136,7 +143,13 @@ target/ .next/ .nuxt/ .turbo/ .cache/ coverage/ __pycache__/ .pytest_cache/
 bytecode and temp files (`*.pyc *.pyo *.class *.tmp *.swp *~`), and
 `.veloignore`.
 
-`.env` and `.env.*` are **not** ignored by default.
+`.env` and `.env.*` are kept by default — they are un-ignored even if a
+project's `.gitignore` lists them. Use `.veloignore`, config `ignore` or
+CLI `--ignore` to opt out.
+
+Limit: if `.gitignore` ignores a whole folder, such as `config/`, then `.env`
+files inside it are not scanned, because velo never descends into an ignored
+folder. An anchored `.veloignore` negation such as `!/config/.env` keeps one.
 
 The store directory is always excluded, even from explicit includes.
 

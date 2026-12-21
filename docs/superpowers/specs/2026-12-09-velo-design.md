@@ -64,11 +64,24 @@ on the hardlink limit (EMLINK). `Ensure` refuses to write format 1.
 
 ## 5. Filtering
 
-Order: built-in defaults, `.veloignore`, config, CLI; last match wins, `!`
-negates. Include beats ignores and both gates. Patterns: basename at any depth,
-anchored when a slash is present (including a leading slash), trailing slash =
-dirs only, `**` spans segments. Defaults cover VCS dirs, package caches,
-build output, OS junk, bytecode/temp files, and `.veloignore`. `.env*` is kept.
+Order: built-in defaults, `.gitignore` (root then nested), built-in `.env`
+negations, built-in `.env/` folder ignores, `.veloignore`, config, CLI; last
+match wins, `!` negates. Include beats ignores and both gates. Patterns:
+basename at any depth, anchored when a slash is present (including a leading
+slash), trailing slash = dirs only, `**` spans segments. Backslash escapes:
+`\#` literal hash, `\!` literal bang, `\ ` literal space, `\\` literal
+backslash. Defaults cover VCS dirs, package caches, build output, OS junk,
+bytecode/temp files, and `.veloignore`. `.env*` files are kept via built-in
+negations after `.gitignore`, so a project `.gitignore` cannot drop them; a
+user's own `.veloignore`, config `ignore` or CLI `--ignore` can still opt out.
+Directories named `.env` (e.g. a Python virtualenv) are ignored by a
+trailing-slash rule even though `.env` files are tracked. `.gitignore` files
+are read from the root and from every subdirectory; nested `.gitignore`
+patterns only match paths under their own directory.
+
+Limit: if `.gitignore` ignores a whole folder such as `config/`, `.env` files
+inside it are not scanned, because velo never descends into an ignored folder.
+An anchored `.veloignore` negation such as `!/config/.env` keeps one.
 The dest is always excluded, even from includes. Binary detection reads at most
 512 bytes. Symlinked dirs, FIFOs, sockets and devices are skipped with a
 warning; symlinked files are read through.

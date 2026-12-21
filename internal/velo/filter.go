@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
-	pathpkg "path"
 	"path/filepath"
+	pathpkg "path"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -27,16 +29,39 @@ type Pattern struct {
 //   - a "/" anywhere else anchors the pattern to the root
 //   - no slash means basename match at any depth
 //   - "*" "?" "[...]" glob per segment, "**" spans segments
+//   - backslash escapes: "\#" literal hash, "\!" literal bang, "\ " literal
+//     space, "\\" literal backslash
 func ParsePattern(raw string) (*Pattern, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.HasPrefix(s, "#") {
+	// Strip line ending only; trailing unescaped whitespace is handled below.
+	s := strings.TrimSuffix(raw, "\r")
+	s = strings.TrimSuffix(s, "\n")
+
+	// Trim trailing unescaped spaces/tabs (gitignore ignores them unless escaped).
+	s = trimTrailingUnescapedSpaces(s)
+
+	// Skip blank lines.
+	if strings.TrimSpace(s) == "" {
 		return nil, nil
 	}
-	p := &Pattern{Raw: raw}
-	if strings.HasPrefix(s, "!") {
-		p.Neg = true
-		s = strings.TrimSpace(s[1:])
+
+	// Comment: first non-space character is "#" (unescaped).
+	if isCommentLine(s) {
+		return nil, nil
 	}
+
+	p := &Pattern{Raw: raw}
+	// Check for leading unescaped "!" (negation) BEFORE unescaping,
+	// so "\!bang" stays literal and "!bang" is a negation.
+	if len(s) > 0 && s[0] == '!' {
+		p.Neg = true
+		s = s[1:]
+	}
+	// Unescape gitignore escape sequences
+	unescaped, err := unescapeGitignore(s)
+	if err != nil {
+		return nil, fmt.Errorf("invalid pattern %q: %w", raw, err)
+	}
+	s = unescaped
 	if strings.HasSuffix(s, "/") {
 		p.DirOnly = true
 		s = strings.TrimSuffix(s, "/")
@@ -66,6 +91,55 @@ func ParsePattern(raw string) (*Pattern, error) {
 		return nil, fmt.Errorf("invalid pattern %q: no segments", raw)
 	}
 	return p, nil
+}
+
+// trimTrailingUnescapedSpaces removes trailing spaces and tabs that are not
+// escaped with a backslash. Escaped whitespace ("\ ", "\t") is preserved.
+func trimTrailingUnescapedSpaces(s string) string {
+	end := len(s)
+	for end > 0 && (s[end-1] == ' ' || s[end-1] == '\t') {
+		if end >= 2 && s[end-2] == '\\' {
+			break // escaped whitespace, keep it
+		}
+		end--
+	}
+	return s[:end]
+}
+
+// isCommentLine reports whether the first non-space character is an unescaped "#".
+func isCommentLine(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t':
+			continue
+		case '#':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// unescapeGitignore converts gitignore escape sequences to literal characters:
+// "\#" -> "#", "\!" -> "!", "\ " -> " ", "\\" -> "\". Any other backslash
+// sequence keeps the escaped character as-is.
+func unescapeGitignore(s string) (string, error) {
+	var result strings.Builder
+	i := 0
+	for i < len(s) {
+		if s[i] == '\\' {
+			if i+1 >= len(s) {
+				return "", fmt.Errorf("trailing backslash")
+			}
+			result.WriteByte(s[i+1])
+			i += 2
+		} else {
+			result.WriteByte(s[i])
+			i++
+		}
+	}
+	return result.String(), nil
 }
 
 func splitRel(rel string) []string {
@@ -106,7 +180,10 @@ func segMatch(pat, s string) bool {
 	if rest := pat[1:]; pat[0] == '*' && !strings.ContainsAny(rest, `*?[\`) {
 		return strings.HasSuffix(s, rest) // "*.pyc", "*~"
 	}
-	ok, err := pathpkg.Match(pat, s)
+	// Git-unescaped patterns may contain literal backslashes. path.Match also
+	// treats backslash as an escape, so double them before matching.
+	escaped := strings.ReplaceAll(pat, "\\", "\\\\")
+	ok, err := pathpkg.Match(escaped, s)
 	return err == nil && ok
 }
 
@@ -189,9 +266,42 @@ var defaultIgnorePatterns = []string{
 	"*.pyc", "*.pyo", "*.class", "*.tmp", "*.swp", "*~",
 }
 
+// defaultDirNames are directory names that velo never descends into when
+// looking for nested .gitignore files. They mirror the DirOnly entries in
+// defaultIgnorePatterns. Kept separate so findNestedGitignores can reuse them
+// without duplicating the list.
+var defaultDirNames = []string{
+	".git", ".hg", ".svn", ".idea",
+	"node_modules", "bower_components", "dist", "build", "target",
+	".next", ".nuxt", ".turbo", ".parcel-cache",
+	"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+	".tox", ".nox", ".venv", "venv",
+	".cache", "coverage", ".nyc_output",
+}
+
+// defaultEnvNegations un-ignore .env files so they stay tracked even when a
+// project's .gitignore ignores them. They are negations (not includes) so a
+// user can still opt out with .veloignore or --ignore, and because they are
+// unanchored they never force velo to descend into ignored folders like
+// node_modules.
+var defaultEnvNegations = []string{
+	"!.env",
+	"!.env.*",
+}
+
+// defaultEnvFolderIgnores re-ignores directories named .env (e.g. a Python
+// virtualenv) so velo never walks into them and backs up the whole
+// environment. It sits after defaultEnvNegations so .env files are still
+// tracked; only the folder itself is excluded. GitHub's Python .gitignore
+// template lists `.env`, which matches both files and directories.
+var defaultEnvFolderIgnores = []string{
+	".env/",
+}
+
 // Filter decides what the scanner includes. Evaluation order: built-in
-// defaults, then .veloignore, then config ignore, then CLI ignore;
-// last matching pattern wins. Explicit includes always win.
+// defaults, then .gitignore (root then nested), then built-in env negations,
+// then built-in .env/ folder ignores, then .veloignore, then config ignore,
+// then CLI ignore; last matching pattern wins. Explicit includes always win.
 type Filter struct {
 	patterns []*Pattern
 	includes []*Pattern
@@ -202,6 +312,10 @@ type Filter struct {
 	// so a watch does not reopen unchanged binaries on every pass.
 	binMu   sync.Mutex
 	binSeen map[string]Fingerprint
+
+	// Warnings are non-fatal problems read from ignore files, such as an
+	// unparseable .gitignore line that was skipped. The caller prints them.
+	Warnings []string
 }
 
 // BuildFilter constructs a Filter for root/destAbs. cliIgnore/cliInclude are
@@ -226,11 +340,87 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 			return nil, err
 		}
 	}
-	ignoreFilePatterns, err := readIgnoreFile(rootAbs)
+	gitIgnorePatterns, gitIgnoreWarnings, err := readIgnoreFile(rootAbs, ".gitignore", true)
 	if err != nil {
 		return nil, err
 	}
-	for _, raw := range ignoreFilePatterns {
+	f.Warnings = append(f.Warnings, gitIgnoreWarnings...)
+	for _, raw := range gitIgnorePatterns {
+		if err := add(&f.patterns, raw); err != nil {
+			return nil, fmt.Errorf("read .gitignore: %w", err)
+		}
+	}
+	// Nested .gitignore files in subdirectories. Patterns from each directory's
+	// .gitignore are prefixed with that directory path. Unanchored patterns
+	// (no leading "/") match at any depth under their directory via a leading
+	// "dirRel/**/"; anchored patterns match exactly at "dirRel/". Processed in
+	// sorted order so deeper directories override shallower ones (last match wins).
+	// Skip directories already ignored by defaults and root .gitignore; git
+	// never reads a .gitignore inside an ignored folder.
+	currentPatterns := make([]*Pattern, len(f.patterns))
+	copy(currentPatterns, f.patterns)
+	nestedGitignores, nestedWarnings, err := findNestedGitignores(rootAbs, f.destRel, func(rel string) bool {
+		return dirIgnoredBy(currentPatterns, rel)
+	})
+	if err != nil {
+		return nil, err
+	}
+	f.Warnings = append(f.Warnings, nestedWarnings...)
+	var nestedDirs []string
+	for dirRel := range nestedGitignores {
+		nestedDirs = append(nestedDirs, dirRel)
+	}
+	sort.Strings(nestedDirs)
+	for _, dirRel := range nestedDirs {
+		for _, raw := range nestedGitignores[dirRel] {
+			neg := strings.HasPrefix(raw, "!")
+			pattern := raw
+			if neg {
+				pattern = pattern[1:]
+			}
+			anchored := strings.HasPrefix(pattern, "/")
+			if anchored {
+				pattern = pattern[1:]
+			}
+			var prefixed string
+			if anchored {
+				prefixed = dirRel + "/" + pattern
+			} else {
+				prefixed = dirRel + "/**/" + pattern
+			}
+			p, err := ParsePattern(prefixed)
+			if err != nil {
+				f.Warnings = append(f.Warnings, fmt.Sprintf("skip unparseable nested .gitignore line in %s/.gitignore: %v", dirRel, err))
+				continue
+			}
+			p.Neg = neg
+			p.Anchored = true // nested patterns are anchored to their directory
+			f.patterns = append(f.patterns, p)
+		}
+	}
+	// Built-in env negations un-ignore .env files even when .gitignore ignores
+	// them. They sit right after .gitignore so they win over it, before
+	// .veloignore/config/CLI ignores so a user can still opt out.
+	for _, raw := range defaultEnvNegations {
+		if err := add(&f.patterns, raw); err != nil {
+			return nil, err
+		}
+	}
+	// Built-in .env/ folder ignores re-ignore directories named .env (e.g. a
+	// Python virtualenv) so velo never walks into them. They sit after the
+	// env negations so .env files are still tracked; only the folder itself
+	// is excluded. GitHub's Python .gitignore template lists `.env`, which
+	// matches both files and directories.
+	for _, raw := range defaultEnvFolderIgnores {
+		if err := add(&f.patterns, raw); err != nil {
+			return nil, err
+		}
+	}
+	veloIgnorePatterns, _, err := readIgnoreFile(rootAbs, ".veloignore", false)
+	if err != nil {
+		return nil, err
+	}
+	for _, raw := range veloIgnorePatterns {
 		if err := add(&f.patterns, raw); err != nil {
 			return nil, err
 		}
@@ -258,23 +448,109 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 	return f, nil
 }
 
-func readIgnoreFile(rootAbs string) ([]string, error) {
-	data, err := os.ReadFile(filepath.Join(rootAbs, ".veloignore"))
+// readIgnoreFile reads an ignore file. When lenient is true, unparseable
+// lines are skipped and recorded in the warnings instead of failing.
+func readIgnoreFile(rootAbs, name string, lenient bool) ([]string, []string, error) {
+	data, err := os.ReadFile(filepath.Join(rootAbs, name))
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read .veloignore: %w", err)
+		return nil, nil, fmt.Errorf("read %s: %w", name, err)
 	}
+	return parseIgnoreLines(data, name, lenient)
+}
+
+// parseIgnoreLines parses the lines of an ignore file. When lenient is true,
+// unparseable lines are skipped and recorded in warnings instead of failing.
+func parseIgnoreLines(data []byte, source string, lenient bool) ([]string, []string, error) {
 	var out []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	var warnings []string
+	for i, raw := range strings.Split(string(data), "\n") {
+		// Only strip the line ending; ParsePattern handles trailing
+		// unescaped whitespace and leading whitespace itself.
+		line := strings.TrimSuffix(raw, "\r")
+		p, err := ParsePattern(line)
+		if err != nil {
+			if lenient {
+				warnings = append(warnings, fmt.Sprintf("skip unparseable line %d in %s: %v", i+1, source, err))
+				continue
+			}
+			return nil, nil, fmt.Errorf("%s:%d: %s: %w", source, i+1, line, err)
+		}
+		if p == nil {
+			continue // blank line or comment
 		}
 		out = append(out, line)
 	}
-	return out, nil
+	return out, warnings, nil
+}
+
+// findNestedGitignores walks rootAbs and returns the parsed patterns from each
+// .gitignore file found in a subdirectory, keyed by that directory's
+// root-relative path. The root's own .gitignore is not included. The dest
+// store directory and ignored folders are skipped: git never reads a
+// .gitignore inside a folder its own rules ignore, so velo doesn't either.
+// Warnings (walk errors, real read errors) are returned separately.
+// ignoredDir is called for each directory; if true, the directory and its
+// children are skipped.
+func findNestedGitignores(rootAbs, destRel string, ignoredDir func(rel string) bool) (map[string][]string, []string, error) {
+	result := make(map[string][]string)
+	var warnings []string
+	err := filepath.WalkDir(rootAbs, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			warnings = append(warnings, fmt.Sprintf("skip directory during nested .gitignore scan: %v", walkErr))
+			return nil
+		}
+		if path == rootAbs {
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(rootAbs, path)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("skip directory %s during nested .gitignore scan: %v", path, err))
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		// Skip the dest store directory; never read .gitignore from inside it.
+		if destRel != "" && (rel == destRel || strings.HasPrefix(rel, destRel+"/")) {
+			return filepath.SkipDir
+		}
+		// Skip default-ignored folder names; git wouldn't read .gitignore from them either.
+		segs := splitRel(rel)
+		for _, seg := range segs {
+			for _, bad := range defaultDirNames {
+				if seg == bad {
+					return filepath.SkipDir
+				}
+			}
+		}
+		// Skip directories already ignored by accumulated rules; git never
+		// reads a .gitignore inside a folder it ignores.
+		if ignoredDir != nil && ignoredDir(rel) {
+			return filepath.SkipDir
+		}
+		giPath := filepath.Join(path, ".gitignore")
+		data, err := os.ReadFile(giPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil // no .gitignore here
+			}
+			warnings = append(warnings, fmt.Sprintf("read %s during nested .gitignore scan: %v", giPath, err))
+			return nil
+		}
+		patterns, w, err := parseIgnoreLines(data, giPath, true)
+		if err != nil {
+			warnings = append(warnings, w...)
+			return err
+		}
+		warnings = append(warnings, w...)
+		result[rel] = patterns
+		return nil
+	})
+	return result, warnings, err
 }
 
 // Included reports whether rel is explicitly included (beats every ignore
@@ -318,6 +594,21 @@ func (f *Filter) Ignored(rel string, isDir bool) bool {
 	ignored := false
 	for _, p := range f.patterns {
 		if p.matchesSegs(segs, isDir) {
+			ignored = !p.Neg
+		}
+	}
+	return ignored
+}
+
+// dirIgnoredBy reports whether the directory rel is ignored by the given
+// patterns. Used while discovering nested .gitignore files: git never reads
+// a .gitignore inside a folder its own rules ignore, so velo skips those
+// folders too. Includes and dest exclusions are not considered here.
+func dirIgnoredBy(patterns []*Pattern, rel string) bool {
+	segs := splitRel(rel)
+	ignored := false
+	for _, p := range patterns {
+		if p.matchesSegs(segs, true) {
 			ignored = !p.Neg
 		}
 	}

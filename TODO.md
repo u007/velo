@@ -26,6 +26,10 @@ are complete; these remain.
 - [ ] Ctrl-C granularity mid-copy: a stop is checked between files, so copying
       one very large file finishes before the pass aborts. A second Ctrl-C
       exits immediately in the meantime.
+- [ ] shortcut: `findNestedGitignores` walks the tree once per `setupRoot`
+      call, in addition to `Scan`'s own walk. For large trees this is a second
+      full pass at startup. Consider reusing the snapshot walk to discover
+      nested `.gitignore` files, or cache the result across passes.
 
 ## Decisions recorded
 

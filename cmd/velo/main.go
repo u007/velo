@@ -486,6 +486,9 @@ func setupRoot(root string, p *parsed) (*rootSetup, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, w := range filter.Warnings {
+		fmt.Fprintf(os.Stderr, "velo: %s\n", w)
+	}
 	store := velo.NewStore(root, cfg.DestAbs)
 	store.SetCodec(codec)
 	return &rootSetup{cfg: cfg, filter: filter, store: store, engine: velo.NewEngine(store)}, nil
