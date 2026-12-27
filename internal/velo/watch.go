@@ -139,67 +139,97 @@ func watchPollLoop(t WatchTarget, stop <-chan struct{}, logf func(string, ...any
 	}
 }
 
-const (
-	debounceQuiet = 300 * time.Millisecond
-	debounceCap   = 5 * time.Second
-)
+// fsBatchHook runs at the start of every fsnotify batch pass. Tests count
+// passes through it; production leaves it a no-op.
+var fsBatchHook = func() {}
+
+// watchEntry is one registered watch: its owning target and whether the path is
+// a directory (true) or an individually watched file (false).
+type watchEntry struct {
+	owner int
+	isDir bool
+}
 
 // watchFSMulti shares one fsnotify watcher across every fsnotify target.
+//
+// Batching: the first relevant event arms ONE timer, whose length is the
+// smallest fsnotify target interval. Later events never reset it. When it
+// fires the timer is cleared and a pass runs synchronously. Events that arrive
+// during the pass wait in the watcher's queue and are read only after the pass
+// returns, so they arm the next timer only once the last batch is done.
 func watchFSMulti(targets []WatchTarget, idx []int, done <-chan struct{}, logf func(string, ...any)) error {
 	w, err := newFSWatcher()
 	if err != nil {
+		if isHandleLimit(err) || errors.Is(err, syscall.ENOSPC) {
+			return fmt.Errorf("fsnotify: start watcher (%w); %s", err, watchLimitAdvice(err))
+		}
 		return fmt.Errorf("fsnotify: start watcher: %w", err)
 	}
 	defer w.Close()
 
-	watched := map[string]int{} // absolute dir -> target index
+	watched := map[string]watchEntry{} // absolute path -> owning target and kind
 	for _, i := range idx {
 		t := targets[i]
-		if err := addWatchTreeFor(w, t.Config.Root, "", t.Filter, i, watched); err != nil {
+		if err := addWatchTreeFor(w, t.Config.Root, "", t.Filter, i, watched, logf); err != nil {
 			return err
 		}
 	}
 	if len(watched) == 0 {
 		return fmt.Errorf("fsnotify: no directories could be watched")
 	}
+	// lowHandles warns once per crossing of the handle-ceiling threshold. It is
+	// checked after each registration and after each pass; it never stops the watcher.
+	var lowHandles lowHandleWarner
+	checkHandles := func() { lowHandles.check(logf, handleGaugesFn(len(watched))) }
+	checkHandles()
 
-	runAll := func() {
+	// runAll runs one pass per fsnotify target. Only a handle-limit error is
+	// returned (it ends the watcher); other snapshot errors are logged and the
+	// watcher keeps going. Headroom is checked before and after the pass: fsnotify's
+	// kqueue backend discards the error when a new file cannot be opened, so the
+	// shortage is visible only here.
+	runAll := func() error {
+		fsBatchHook()
+		workers := maxWorkers(targets, idx)
+		if err := checkFDHeadroom(workers); err != nil {
+			return err
+		}
 		for _, i := range idx {
 			t := targets[i]
 			if err := runSnapshotOnce(t.Engine, t.Config, t.Filter, done, logf); err != nil {
+				if isHandleLimit(err) {
+					return err
+				}
 				logf("snapshot error (%s): %v", t.Config.Root, err)
 			}
 		}
+		checkHandles()
+		return checkFDHeadroom(workers)
 	}
 
-	var quiet, capTimer *time.Timer
-	var quietC, capC <-chan time.Time
-	resetTimers := func() {
-		if quiet != nil {
-			quiet.Stop()
+	interval := fsBatchInterval(targets, idx)
+	var batch *time.Timer // nil while no batch is pending
+	var batchC <-chan time.Time
+	armBatch := func() {
+		if batch != nil {
+			return // a pending batch is never pushed back by later events
 		}
-		quiet = time.NewTimer(debounceQuiet)
-		quietC = quiet.C
-		if capTimer == nil {
-			capTimer = time.NewTimer(debounceCap)
-			capC = capTimer.C
-		}
+		batch = time.NewTimer(interval)
+		batchC = batch.C
 	}
-	stopTimers := func() {
-		if quiet != nil {
-			quiet.Stop()
-			quiet = nil
-			quietC = nil
-		}
-		if capTimer != nil {
-			capTimer.Stop()
-			capTimer = nil
-			capC = nil
-		}
+	errHandler := &watchErrorHandler{
+		w: w, targets: targets, idx: idx, watched: watched, logf: logf,
+		check: checkHandles, armBatch: armBatch,
 	}
-	defer stopTimers()
+	defer func() {
+		if batch != nil {
+			batch.Stop()
+		}
+	}()
 
-	runAll()
+	if err := runAll(); err != nil {
+		return watchLimitError(err)
+	}
 	for {
 		select {
 		case <-done:
@@ -216,37 +246,185 @@ func watchFSMulti(targets []WatchTarget, idx []int, done <-chan struct{}, logf f
 			if underDest(ev.Name, t.Config.DestAbs, t.Filter.destRel) {
 				continue
 			}
+			if ev.Op&^fsnotify.Chmod == 0 {
+				continue // chmod-only changes never change a snapshot
+			}
+			rel, err := filepath.Rel(t.Config.Root, ev.Name)
+			if err != nil {
+				continue
+			}
+			relSlash := filepath.ToSlash(rel)
+			// A removed or renamed folder is forgotten with its subtree, so a
+			// recreated one is registered again by the Create that follows. The
+			// registered kind decides when the path is gone (Remove/Rename): map
+			// membership alone would classify an individually watched file as a
+			// directory. A known path's own type decides whenever it exists.
+			ent, known := watched[ev.Name]
+			isDir := known && ent.isDir
+			if info, err := os.Lstat(ev.Name); err == nil {
+				isDir = info.IsDir()
+			}
+			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				for _, p := range forgetWatched(watched, ev.Name) {
+					unwatchFS(w, p, logf)
+				}
+			}
 			if ev.Op&fsnotify.Create != 0 {
-				if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-					if rel, relErr := filepath.Rel(t.Config.Root, ev.Name); relErr == nil {
-						relSlash := filepath.ToSlash(rel)
-						if !t.Filter.Ignored(relSlash, true) || t.Filter.MayDescend(relSlash) {
-							if err := addWatchTreeFor(w, t.Config.Root, relSlash, t.Filter, owner, watched); err != nil {
-								return err
-							}
+				if info, err := os.Stat(ev.Name); err == nil {
+					isDir = info.IsDir()
+					if isDir && (!t.Filter.Ignored(relSlash, true) || t.Filter.MayDescend(relSlash)) {
+						if _, known := watched[ev.Name]; !known {
+							clearStaleWatches(w, ev.Name, logf)
 						}
+						if err := addWatchTreeFor(w, t.Config.Root, relSlash, t.Filter, owner, watched, logf); err != nil {
+							return err
+						}
+						checkHandles()
 					}
 				}
 			}
-			resetTimers()
+			if !fsEventRelevant(t.Filter, relSlash, isDir) {
+				continue
+			}
+			armBatch()
 		case err, ok := <-w.Errors:
 			if !ok {
 				return fmt.Errorf("fsnotify: error channel closed")
 			}
-			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				logf("fsnotify: event queue overflow; running a full scan of all roots")
-				runAll()
-				continue
+			if stop, retErr := errHandler.handle(err); stop {
+				return retErr
 			}
-			return watchLimitError(err)
-		case <-quietC:
-			stopTimers()
-			runAll()
-		case <-capC:
-			stopTimers()
-			runAll()
+		case <-batchC:
+			batch, batchC = nil, nil
+			if err := runAll(); err != nil {
+				return watchLimitError(err)
+			}
 		}
 	}
+}
+
+// watchErrorHandler handles one error from the watcher's error channel. The
+// watcher stops on a failed re-registration or an unexpected error; an overflow
+// re-registers and batches, and an unreadable or vanished entry is batched
+// without stopping.
+type watchErrorHandler struct {
+	w        *fsnotify.Watcher
+	targets  []WatchTarget
+	idx      []int
+	watched  map[string]watchEntry
+	logf     func(string, ...any)
+	check    func()
+	armBatch func()
+}
+
+// handle returns stop=true when the watcher must exit with the returned error.
+func (h *watchErrorHandler) handle(err error) (stop bool, retErr error) {
+	if errors.Is(err, fsnotify.ErrEventOverflow) {
+		h.logf("fsnotify: event queue overflow; re-registering watches, a batch follows")
+		if err := reregisterFSWatches(h.w, h.targets, h.idx, h.watched, h.logf); err != nil {
+			return true, err
+		}
+		h.check()
+		h.armBatch()
+		return false, nil
+	}
+	if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		// kqueue opens a file that a Remove event just named, and that file may
+		// have been replaced by an unreadable one or vanished again. The change
+		// still happened, so it is batched; the watcher keeps running.
+		h.logf("fsnotify: skipping unreadable or vanished entry: %v", err)
+		h.armBatch()
+		return false, nil
+	}
+	return true, watchLimitError(err)
+}
+
+// fsBatchInterval is the length of the single batch timer: the smallest
+// interval among the fsnotify targets, so no target waits longer than its own.
+func fsBatchInterval(targets []WatchTarget, idx []int) time.Duration {
+	d := targets[idx[0]].Config.Interval
+	for _, i := range idx[1:] {
+		if iv := targets[i].Config.Interval; iv < d {
+			d = iv
+		}
+	}
+	return d
+}
+
+// fsEventRelevant reports whether a change at rel (slash form, relative to the
+// root) can change what a snapshot pass captures. It mirrors the scan: a path
+// under a directory the scan skips is irrelevant, and so is an ignored path that
+// no include re-admits. isDir is the path's kind when it is known.
+func fsEventRelevant(f *Filter, rel string, isDir bool) bool {
+	if rel == "." {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	for n := 1; n < len(parts); n++ {
+		anc := strings.Join(parts[:n], "/")
+		if f.Ignored(anc, true) && !f.MayDescend(anc) {
+			return false
+		}
+	}
+	if isDir {
+		return !f.Ignored(rel, true) || f.MayDescend(rel)
+	}
+	return !f.Ignored(rel, false)
+}
+
+// forgetWatched drops path and everything under it from the registration map
+// and returns the dropped paths, so the caller can release fsnotify's side too.
+// It runs on Remove and Rename so that a recreated directory is registered again.
+func forgetWatched(watched map[string]watchEntry, path string) []string {
+	prefix := path + string(filepath.Separator)
+	var forgotten []string
+	for p := range watched {
+		if p == path || strings.HasPrefix(p, prefix) {
+			delete(watched, p)
+			forgotten = append(forgotten, p)
+		}
+	}
+	return forgotten
+}
+
+// unwatchFS releases fsnotify's own watch on path, and with it the internal
+// file watches kqueue keeps under a directory. A path fsnotify no longer holds
+// (already removed by its event reader, or never added) is not an error.
+func unwatchFS(w *fsnotify.Watcher, path string, logf func(string, ...any)) {
+	if err := w.Remove(path); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+		logf("fsnotify: release watch %s: %v", path, err)
+	}
+}
+
+// clearStaleWatches drops fsnotify's records under a directory that was renamed
+// away and recreated. kqueue keeps the watch on each file inside a renamed
+// directory, under the old path, and a new file with the same name would reuse
+// that stale descriptor. Add followed by Remove unregisters every internal file
+// watch under path. Both calls are best effort.
+func clearStaleWatches(w *fsnotify.Watcher, path string, logf func(string, ...any)) {
+	if err := w.Add(path); err != nil {
+		logf("fsnotify: clear stale watches: add %s: %v", path, err)
+	}
+	unwatchFS(w, path, logf)
+}
+
+// reregisterFSWatches registers every fsnotify target's tree again after an
+// event-queue overflow. Each target's records are dropped first, in both our map
+// and fsnotify, so a directory that vanished while events were lost is not kept.
+func reregisterFSWatches(w *fsnotify.Watcher, targets []WatchTarget, idx []int, watched map[string]watchEntry, logf func(string, ...any)) error {
+	for _, i := range idx {
+		for p, ent := range watched {
+			if ent.owner == i {
+				delete(watched, p)
+				unwatchFS(w, p, logf)
+			}
+		}
+		t := targets[i]
+		if err := addWatchTreeFor(w, t.Config.Root, "", t.Filter, i, watched, logf); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ownerOf returns the target whose root contains path, preferring the longest
@@ -288,10 +466,22 @@ func underDest(path, destAbs, destRel string) bool {
 // addWatchTreeFor registers root/dirRel and every admitted subdirectory under
 // owner. It applies the same ignore filter snapshot scanning uses and never
 // watches the store.
-func addWatchTreeFor(w *fsnotify.Watcher, root, dirRel string, filter *Filter, owner int, watched map[string]int) error {
+func addWatchTreeFor(w *fsnotify.Watcher, root, dirRel string, filter *Filter, owner int, watched map[string]watchEntry, logf func(string, ...any)) error {
 	start := filepath.Join(root, filepath.FromSlash(dirRel))
 	return filepath.WalkDir(start, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			// A directory that vanished during the walk has nothing left to watch.
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			if isHandleLimit(walkErr) {
+				// Out of handles: a directory skipped here would never be watched.
+				return watchLimitError(walkErr)
+			}
+			if errors.Is(walkErr, fs.ErrPermission) {
+				logf("fsnotify: not watching unreadable %s: %v", path, walkErr)
+				return nil
+			}
 			return fmt.Errorf("fsnotify: walk %s: %w", path, walkErr)
 		}
 		if !d.IsDir() {
@@ -316,21 +506,123 @@ func addWatchTreeFor(w *fsnotify.Watcher, root, dirRel string, filter *Filter, o
 		if _, ok := watched[path]; ok {
 			return nil
 		}
-		if err := w.Add(path); err != nil {
+		switch err := addWatchDir(w, path, logf); {
+		case err == nil:
+			watched[path] = watchEntry{owner: owner, isDir: true}
+			return nil
+		case errors.Is(err, errWatchDirGone):
+			return filepath.SkipDir // really vanished before it could be watched
+		case errors.Is(err, errWatchDirPartial):
+			// Not fatal: keep the directory, watch its files one by one, and let
+			// the walk continue into its subdirectories (no SkipDir).
+			logf("fsnotify: %v; watching its files individually and keeping it", err)
+			watched[path] = watchEntry{owner: owner, isDir: true}
+			return watchDirFilesIndividually(w, root, path, filter, owner, watched, logf)
+		case errors.Is(err, fs.ErrPermission):
+			logf("fsnotify: not watching unreadable %s: %v", path, err)
+			return filepath.SkipDir
+		default:
 			return watchLimitError(err)
 		}
-		watched[path] = owner
-		return nil
 	})
 }
 
+// watchAddAttempts bounds how often one directory is registered again when its
+// entries keep vanishing under the registration.
+const watchAddAttempts = 10
+
+// errWatchDirGone reports that a directory did not exist when its Add failed.
+var errWatchDirGone = errors.New("directory is gone")
+
+// errWatchDirPartial reports that the directory is alive but one of its entries
+// keeps failing the Add (a dangling symlink, or one that never settles). The
+// directory's own registration is kept; the caller watches its files one by one.
+var errWatchDirPartial = errors.New("directory entry keeps failing")
+
+// addWatchDir registers one directory. kqueue opens every entry of a directory
+// while registering it, so an entry that is created and deleted during the Add,
+// or a dangling symlink, fails the whole call with ENOENT although the directory
+// is alive. Such a failure is retried, and the directory is reported gone only
+// if Lstat agrees. A failed attempt leaves the directory half-registered, so
+// fsnotify's record is released before each retry; a bare re-Add would then
+// succeed without listing the entries. When the last attempt still fails, the
+// record is kept on purpose: its NOTE_WRITE flag still reports creations and
+// deletions in the directory.
+func addWatchDir(w *fsnotify.Watcher, path string, logf func(string, ...any)) error {
+	var err error
+	for attempt := 0; attempt < watchAddAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		err = w.Add(path)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			unwatchFS(w, path, logf)
+			return err
+		}
+		if _, statErr := os.Lstat(path); errors.Is(statErr, fs.ErrNotExist) {
+			unwatchFS(w, path, logf)
+			return errWatchDirGone
+		} else if statErr != nil {
+			unwatchFS(w, path, logf)
+			return fmt.Errorf("fsnotify: stat %s: %w", path, statErr)
+		}
+		if attempt < watchAddAttempts-1 {
+			unwatchFS(w, path, logf)
+		}
+	}
+	return fmt.Errorf("%w: %s: %w", errWatchDirPartial, path, err)
+}
+
+// watchDirFilesIndividually adds each admitted regular file of dir as its own
+// watch. It runs when addWatchDir gave up on the directory: fsnotify stops
+// listing at the failing entry, so the files after it would otherwise be
+// unwatched. Symlinks and subdirectories are skipped here (the walk visits the
+// subdirectories); a file that cannot be watched is logged and skipped.
+func watchDirFilesIndividually(w *fsnotify.Watcher, root, dir string, filter *Filter, owner int, watched map[string]watchEntry, logf func(string, ...any)) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if isHandleLimit(err) {
+			return watchLimitError(err)
+		}
+		logf("fsnotify: list %s: %v", dir, err)
+		return nil
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		child := filepath.Join(dir, e.Name())
+		rel, err := filepath.Rel(root, child)
+		if err != nil || filter.Ignored(filepath.ToSlash(rel), false) {
+			continue
+		}
+		if _, ok := watched[child]; ok {
+			continue
+		}
+		if err := w.Add(child); err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+				unwatchFS(w, child, logf)
+				logf("fsnotify: not watching %s: %v", child, err)
+				continue
+			}
+			return watchLimitError(err)
+		}
+		watched[child] = watchEntry{owner: owner, isDir: false}
+	}
+	return nil
+}
+
 // watchLimitError converts kernel watch-limit failures into actionable errors.
+// The advice is one final line (see watchLimitAdvice).
 func watchLimitError(err error) error {
 	if errors.Is(err, syscall.ENOSPC) {
-		return fmt.Errorf("fsnotify: watch limit reached (%v); raise fs.inotify.max_user_watches or use watchMode = poll", err)
+		return fmt.Errorf("fsnotify: watch limit reached (%w); %s", err, watchLimitAdvice(err))
 	}
-	if errors.Is(err, syscall.EMFILE) {
-		return fmt.Errorf("fsnotify: too many open files (%v); raise ulimit -n or use watchMode = poll", err)
+	if isHandleLimit(err) {
+		return fmt.Errorf("fsnotify: too many open files (%w); %s", err, watchLimitAdvice(err))
 	}
 	return fmt.Errorf("fsnotify: %w", err)
 }

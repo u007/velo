@@ -7,8 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	pathpkg "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +20,17 @@ type Pattern struct {
 	Neg      bool
 	DirOnly  bool
 	Anchored bool
-	Segments []string
+	// Loose marks a nested .gitignore pattern that git would match at any depth
+	// below its directory (no "/" at its beginning or middle), plus a bare
+	// "**/foo" pattern which matches a basename at any depth. Velo anchors it
+	// under that directory so matching stays there, but MayDescend must not
+	// treat it as a reason to walk an ignored folder.
+	Loose bool
+	// literalPrefix holds the directory segments from parseNestedPattern.
+	// They are matched literally (not as globs) so a directory named "[id]"
+	// matches itself and not "i/" or "d/".
+	literalPrefix []string
+	Segments      []string
 }
 
 // ParsePattern parses one gitignore-subset pattern.
@@ -213,12 +223,19 @@ func (p *Pattern) matchesSegs(segs []string, isDir bool) bool {
 		}
 		return false
 	}
-	for i := 1; i <= len(segs); i++ {
-		prefixIsDir := i < len(segs) || isDir
+	// Match the literal directory prefix first (from parseNestedPattern).
+	for i, ls := range p.literalPrefix {
+		if i >= len(segs) || segs[i] != ls {
+			return false
+		}
+	}
+	rest := segs[len(p.literalPrefix):]
+	for i := 1; i <= len(rest); i++ {
+		prefixIsDir := i < len(rest) || isDir
 		if p.DirOnly && !prefixIsDir {
 			continue
 		}
-		if matchSegments(p.Segments, segs[:i]) {
+		if matchSegments(p.Segments, rest[:i]) {
 			return true
 		}
 	}
@@ -226,26 +243,37 @@ func (p *Pattern) matchesSegs(segs []string, isDir bool) bool {
 }
 
 // MayMatchUnder reports whether the pattern could match some path strictly
-// under dirRel. Conservative: true whenever it cannot be ruled out.
+// under dirRel. Conservative: true whenever it cannot be ruled out. Segments
+// are compared left to right: a literal or glob mismatch rules the directory
+// out, reaching a "**" segment cannot be ruled out, and when the directory's
+// segments run out first a match is possible only if pattern segments remain.
 func (p *Pattern) MayMatchUnder(dirRel string) bool {
-	dirSegs := splitRel(dirRel)
 	if !p.Anchored {
 		return true // single segment may match some deeper basename
 	}
-	for _, seg := range p.Segments {
-		if seg == "**" {
-			return true
+	dirSegs := splitRel(dirRel)
+	// Match the literal directory prefix first.
+	for i, ls := range p.literalPrefix {
+		if i >= len(dirSegs) || dirSegs[i] != ls {
+			return false
 		}
 	}
-	if len(p.Segments) <= len(dirSegs) {
-		return false
+	restDirs := dirSegs[len(p.literalPrefix):]
+	if len(restDirs) == 0 {
+		return len(p.Segments) > 0 // pattern has segments remaining below dirRel
 	}
-	for i, ds := range dirSegs {
+	for i, ds := range restDirs {
+		if i >= len(p.Segments) {
+			return false // the pattern ends at or above dirRel
+		}
+		if p.Segments[i] == "**" {
+			return true
+		}
 		if !segMatch(p.Segments[i], ds) {
 			return false
 		}
 	}
-	return true
+	return len(p.Segments) > len(restDirs)
 }
 
 var defaultIgnorePatterns = []string{
@@ -350,11 +378,11 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 			return nil, fmt.Errorf("read .gitignore: %w", err)
 		}
 	}
-	// Nested .gitignore files in subdirectories. Patterns from each directory's
-	// .gitignore are prefixed with that directory path. Unanchored patterns
-	// (no leading "/") match at any depth under their directory via a leading
-	// "dirRel/**/"; anchored patterns match exactly at "dirRel/". Processed in
-	// sorted order so deeper directories override shallower ones (last match wins).
+	// Nested .gitignore files in subdirectories. Each line is scoped to its
+	// directory by parseNestedPattern: a line with a "/" at its beginning or
+	// middle matches exactly under "dirRel/", any other line at any depth under
+	// it. Processed in sorted order so deeper directories override shallower
+	// ones (last match wins).
 	// Skip directories already ignored by defaults and root .gitignore; git
 	// never reads a .gitignore inside an ignored folder.
 	currentPatterns := make([]*Pattern, len(f.patterns))
@@ -373,28 +401,11 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 	sort.Strings(nestedDirs)
 	for _, dirRel := range nestedDirs {
 		for _, raw := range nestedGitignores[dirRel] {
-			neg := strings.HasPrefix(raw, "!")
-			pattern := raw
-			if neg {
-				pattern = pattern[1:]
-			}
-			anchored := strings.HasPrefix(pattern, "/")
-			if anchored {
-				pattern = pattern[1:]
-			}
-			var prefixed string
-			if anchored {
-				prefixed = dirRel + "/" + pattern
-			} else {
-				prefixed = dirRel + "/**/" + pattern
-			}
-			p, err := ParsePattern(prefixed)
+			p, err := parseNestedPattern(dirRel, raw)
 			if err != nil {
 				f.Warnings = append(f.Warnings, fmt.Sprintf("skip unparseable nested .gitignore line in %s/.gitignore: %v", dirRel, err))
 				continue
 			}
-			p.Neg = neg
-			p.Anchored = true // nested patterns are anchored to their directory
 			f.patterns = append(f.patterns, p)
 		}
 	}
@@ -448,6 +459,57 @@ func BuildFilter(rootAbs, destAbs string, cfg Config, cliIgnore, cliInclude []st
 	return f, nil
 }
 
+// parseNestedPattern scopes one line of dirRel/.gitignore to that directory.
+// Git anchors a pattern that has a "/" at its beginning or middle; a trailing
+// "/" does not count. ParsePattern applies that same rule, so its verdict
+// decides. An unanchored line matches at any depth under dirRel, so "**" is
+// inserted before its segments. Every nested pattern is anchored (matching
+// stays under dirRel), and an unanchored one is marked Loose.
+//
+// The dirRel segments are literal directory names and must bypass glob
+// matching: they are stored in literalPrefix, not run through ParsePattern, so a
+// directory named "[id]" matches itself and not "i/" or "d/".
+func parseNestedPattern(dirRel, raw string) (*Pattern, error) {
+	gitPat, err := ParsePattern(raw)
+	if err != nil {
+		return nil, err
+	}
+	if gitPat == nil {
+		return nil, fmt.Errorf("%q is not a pattern", raw)
+	}
+
+	dirSegs := splitRel(dirRel)
+
+	// Segments holds only the pattern's segments (glob semantics). dirRel
+	// segments are stored in literalPrefix and matched literally, so glob
+	// characters in a directory name are not interpreted.
+	var segs []string
+	if !gitPat.Anchored {
+		segs = append(segs, "**")
+	}
+	segs = append(segs, gitPat.Segments...)
+
+	loose := !gitPat.Anchored
+	// A pattern of exactly "**/foo" matches a basename at any depth under the
+	// directory, like an unanchored pattern, so it must not force descent based
+	// on directory names alone. Longer patterns such as "**/dist/.gitkeep"
+	// descend into subdirectories and are not Loose.
+	if len(gitPat.Segments) == 2 && gitPat.Segments[0] == "**" {
+		loose = true
+	}
+
+	p := &Pattern{
+		Raw:           raw,
+		Neg:           gitPat.Neg,
+		DirOnly:       gitPat.DirOnly,
+		Anchored:      true, // nested patterns are anchored to their directory
+		Loose:         loose,
+		literalPrefix: dirSegs,
+		Segments:      segs,
+	}
+	return p, nil
+}
+
 // readIgnoreFile reads an ignore file. When lenient is true, unparseable
 // lines are skipped and recorded in the warnings instead of failing.
 func readIgnoreFile(rootAbs, name string, lenient bool) ([]string, []string, error) {
@@ -499,6 +561,11 @@ func findNestedGitignores(rootAbs, destRel string, ignoredDir func(rel string) b
 	var warnings []string
 	err := filepath.WalkDir(rootAbs, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if isHandleLimit(walkErr) {
+				// A directory skipped for lack of handles would silently lose
+				// its rules; fail the scan rather than cache "no rules".
+				return fmt.Errorf("nested .gitignore scan %s: %w", path, walkErr)
+			}
 			warnings = append(warnings, fmt.Sprintf("skip directory during nested .gitignore scan: %v", walkErr))
 			return nil
 		}
@@ -537,6 +604,10 @@ func findNestedGitignores(rootAbs, destRel string, ignoredDir func(rel string) b
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil // no .gitignore here
+			}
+			if isHandleLimit(err) {
+				// Not "no rules": the file may hold rules this pass cannot see.
+				return fmt.Errorf("read %s during nested .gitignore scan: %w", giPath, err)
 			}
 			warnings = append(warnings, fmt.Sprintf("read %s during nested .gitignore scan: %v", giPath, err))
 			return nil
@@ -619,6 +690,8 @@ func dirIgnoredBy(patterns []*Pattern, rel string) bool {
 // because an include or an anchored negation may match beneath it. A loose
 // negation (no slash, e.g. "!*.log") cannot re-include files under an
 // excluded folder, matching git's rule; only anchored negations descend.
+// A nested loose negation is anchored internally (see Pattern.Loose), so it is
+// excluded here too.
 func (f *Filter) MayDescend(rel string) bool {
 	if f.inDest(rel) {
 		return false
@@ -629,7 +702,7 @@ func (f *Filter) MayDescend(rel string) bool {
 		}
 	}
 	for _, p := range f.patterns {
-		if p.Neg && p.Anchored && p.MayMatchUnder(rel) {
+		if p.Neg && p.Anchored && !p.Loose && p.MayMatchUnder(rel) {
 			return true
 		}
 	}

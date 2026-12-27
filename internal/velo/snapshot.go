@@ -183,6 +183,16 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	var cancelled atomic.Bool
+	// limitMu guards limitErr, the first handle-limit error of this pass. Once
+	// set, the workers stop storing files but keep draining jobs so the
+	// producer and every goroutine finish.
+	var limitMu sync.Mutex
+	var limitErr error
+	firstLimit := func() error {
+		limitMu.Lock()
+		defer limitMu.Unlock()
+		return limitErr
+	}
 	workers := opts.Config.Workers
 	if workers < 1 {
 		workers = 1
@@ -196,6 +206,9 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 					cancelled.Store(true)
 					continue
 				}
+				if firstLimit() != nil {
+					continue
+				}
 				rel := paths[i]
 				src := filepath.Join(opts.Config.Root, filepath.FromSlash(rel))
 				prevEnt, hadPrev := prevEntries[rel]
@@ -203,6 +216,14 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 				ent, err := e.storeEntry(src, rel, scanned[rel], prevEnt, hadPrev, opts.Filter, addWarn, addSkip)
 				unlock()
 				if err != nil {
+					if isHandleLimit(err) {
+						limitMu.Lock()
+						if limitErr == nil {
+							limitErr = err
+						}
+						limitMu.Unlock()
+						continue
+					}
 					addWarn("snapshot %s: %v", rel, err)
 					continue
 				}
@@ -215,6 +236,12 @@ func (e *Engine) Snapshot(opts SnapshotOptions) (SnapshotResult, error) {
 	}
 	close(jobs)
 	wg.Wait()
+	// A handle-limit abort wins over a stop: the pass is incomplete either way,
+	// and nothing after this point (skips, Added/Modified/Deleted, WriteMeta,
+	// SetLastID, prune) may run on a partial result.
+	if err := firstLimit(); err != nil {
+		return res, err
+	}
 	if cancelled.Load() {
 		return res, ErrInterrupted
 	}
@@ -306,7 +333,11 @@ func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev
 
 	if unchanged && filter.cfg.VerifyModified {
 		oid, _, err := codec.IdentityFile(src)
-		if err != nil {
+		if err != nil && isHandleLimit(err) {
+			// Not "modified": the read never happened. Carrying the old entry
+			// forward on this would hide the limit, so the pass aborts.
+			return Entry{}, fmt.Errorf("verify %s: %w", rel, err)
+		} else if err != nil {
 			addWarn("verify %s: %v", rel, err)
 		} else if oid != prev.Hash {
 			unchanged = false
@@ -349,6 +380,11 @@ func (e *Engine) storeEntry(src, rel string, fp Fingerprint, prev Entry, hadPrev
 		if !errors.Is(err, errSourceChanged) {
 			break
 		}
+	}
+	if isHandleLimit(lastErr) {
+		// Never carry forward or omit a file because the process ran out of
+		// handles: the snapshot would record a deletion it did not see.
+		return Entry{}, fmt.Errorf("snapshot %s: %w", rel, lastErr)
 	}
 
 	if hadPrev && prev.Hash != "" {

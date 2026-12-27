@@ -63,7 +63,7 @@ Listings are always sorted newest first and paginated with `--skip`/`--limit`.
 |---|---|---|
 | `--config PATH` | `<root>/.veloconf.conf` | Config file to load. |
 | `--root DIR` | `.` | Watched root; repeatable for `watch`/`once`/`init`. |
-| `--interval DUR` | `12s` | Poll interval. Accepts `s m h d w` (`7d`, `2w`). |
+| `--interval DUR` | `12s` | Poll interval in `poll` mode. In `fsnotify` mode it is the batch window: the first change starts one timer, and one snapshot pass runs when it fires. Accepts `s m h d w` (`7d`, `2w`). |
 | `--dest DIR` | `<root>/.velo` | Store. Must support hardlinks (probe-checked). |
 | `--retention DUR` | `1d` | Keep snapshots this long. `0` keeps forever. |
 | `--workers N` | `20` | Concurrent copy workers. |
@@ -135,6 +135,13 @@ gates.
 - globs: `* ? [...]`, and `**` across segments
 - backslash escapes: `\#` literal hash, `\!` literal bang, `\ ` literal
   space, `\\` literal backslash
+- nested `.gitignore` rules are scoped to their directory: an unanchored line
+  matches at any depth under it, an anchored line matches exactly under it.
+  Directory names are matched literally, not as globs.
+- Limit: an unanchored nested negation (no slash) does not force descent into
+  subdirectories; only anchored negations do. A bare `**/foo` nested pattern is
+  also Loose and does not force descent, though a root-level `**/foo` still does.
+  Matching still applies to files reached by other means.
 
 Default ignores include `.git/ .hg/ .svn/ .idea/ node_modules/ dist/ build/
 target/ .next/ .nuxt/ .turbo/ .cache/ coverage/ __pycache__/ .pytest_cache/
@@ -193,15 +200,26 @@ content addressing.
 
 `watchMode = poll` is the default and works everywhere. `fsnotify` is strict:
 if the watcher cannot start, or the OS watch limit is hit (Linux
-`fs.inotify.max_user_watches`, `ulimit -n`), velo exits with an error naming
-the limit to raise. It never silently falls back to polling.
+`fs.inotify.max_user_watches`, the hard open-file limit), velo exits with an
+error naming the limit to raise. It never silently falls back to polling.
 
-Events only trigger the same full scan the poller uses, with a 300ms quiet
-window and a 5s cap, so atomic saves and renames need no special handling. An
-event-queue overflow logs a warning and runs a full scan.
+Events only trigger the same full scan the poller uses, batched on one timer
+whose length is `--interval` (the smallest interval when several roots are
+watched). The first relevant change starts the timer and later changes never
+reset it, so constant writes still produce a snapshot each interval. Changes
+made during a pass are batched after it ends, one interval later. Events on
+ignored paths and chmod-only events start no batch. Atomic saves and renames
+need no special handling. An event-queue overflow logs a warning, re-registers
+the watches and schedules a batch.
 
 macOS kqueue holds one file descriptor per watched file and directory; polling
-remains the default there. Network mounts (NFS/SMB) and some container mounts
+remains the default there. When the watcher's open files (and macOS's
+system-wide open-files ceiling, or on Linux its inotify watches) reach 80% of
+their limit, velo logs one line,
+`warning: low file handles: used/limit ...`, ending with the fix. It logs again
+only after usage drops below 80% and climbs back. Exclude large folders in
+`.veloignore` first: every folder costs a descriptor on macOS and a watch on
+Linux. Network mounts (NFS/SMB) and some container mounts
 deliver no events — use polling there.
 
 Watching is per root with its own store. Logs written inside a watched root

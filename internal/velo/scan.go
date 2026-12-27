@@ -33,6 +33,11 @@ func ScanStoppable(root string, f *Filter, stop <-chan struct{}) (map[string]Fin
 			return ErrInterrupted
 		}
 		if walkErr != nil {
+			if isHandleLimit(walkErr) {
+				// Out of handles: the listing is incomplete, not unreadable.
+				// A partial scan would look like deletions, so abort.
+				return fmt.Errorf("scan %s: %w", path, walkErr)
+			}
 			// An unreadable entry must not abort a whole snapshot; record it.
 			warnings = append(warnings, fmt.Sprintf("scan %s: %v", path, walkErr))
 			return nil
@@ -60,12 +65,18 @@ func ScanStoppable(root string, f *Filter, stop <-chan struct{}) (map[string]Fin
 		}
 		info, err := d.Info()
 		if err != nil {
+			if isHandleLimit(err) {
+				return fmt.Errorf("stat %s: %w", path, err)
+			}
 			warnings = append(warnings, fmt.Sprintf("stat %s: %v", path, err))
 			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := os.Stat(path) // follows the link
 			if err != nil {
+				if isHandleLimit(err) {
+					return fmt.Errorf("stat %s: %w", path, err)
+				}
 				warnings = append(warnings, fmt.Sprintf("dangling symlink %s: %v", path, err))
 				return nil
 			}

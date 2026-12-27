@@ -3,6 +3,7 @@ package velo
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -804,5 +805,367 @@ func TestIsBinaryFile(t *testing.T) {
 	}
 	if b, err := IsBinaryFile(empty); err != nil || b {
 		t.Errorf("empty file should be text with no error: binary=%v err=%v", b, err)
+	}
+}
+
+// newTestFilter builds a default Filter for root with the dest store under it.
+func newTestFilter(t *testing.T, root string) *Filter {
+	t.Helper()
+	cfg := DefaultConfig(root)
+	cfg.DestAbs = filepath.Join(root, ".velo")
+	f, err := BuildFilter(root, cfg.DestAbs, cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// writeTestFile writes content to root/rel, creating parent directories.
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// MayMatchUnder must compare segments left to right: a "**" only opens the
+// directory it actually reaches, not every directory because "**" appears
+// somewhere in the pattern.
+func TestMayMatchUnderSegmentwise(t *testing.T) {
+	cases := []struct {
+		pattern string
+		dir     string
+		want    bool
+	}{
+		// !web/**/x may open web/..., never .git or build.
+		{"!web/**/x", ".git", false},
+		{"!web/**/x", "build", false},
+		{"!web/**/x", "x", false},
+		{"!web/**/x", "web", true},
+		{"!web/**/x", "web/foo", true},
+		{"!web/**/x", "web/foo/bar", true},
+		// A literal prefix stops at the first mismatching segment.
+		{"web/dist/.gitkeep", "web", true},
+		{"web/dist/.gitkeep", "web/dist", true},
+		{"web/dist/.gitkeep", "web/a", false},
+		{"web/dist/.gitkeep", "web/dist/.gitkeep", false},
+		{"web/dist/.gitkeep", "web/dist/x", false},
+		// A pattern that ends at the directory cannot match strictly under it.
+		{"web/x", "web/x", false},
+		{"web/x", "web/x/y", false},
+		{"web/x", "web/y", false},
+		// A leading "**" may reach anywhere; a trailing one covers all below.
+		{"**/x", ".git", true},
+		{"**/x", "a/b", true},
+		{"web/**", "web/a", true},
+		{"web/**", "x", false},
+		// Glob segments match as globs.
+		{"web/a*/b", "web/ab", true},
+		{"web/a*/b", "web/zz", false},
+	}
+	for _, c := range cases {
+		p, err := ParsePattern(c.pattern)
+		if err != nil || p == nil {
+			t.Fatalf("ParsePattern(%q): %v", c.pattern, err)
+		}
+		if got := p.MayMatchUnder(c.dir); got != c.want {
+			t.Errorf("ParsePattern(%q).MayMatchUnder(%q) = %v, want %v", c.pattern, c.dir, got, c.want)
+		}
+	}
+}
+
+// A root negation with "**" in the middle must not force descent into
+// default-ignored folders; it still descends into the folder it can reach.
+func TestMayDescendRootDoubleStarNegation(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, ".gitignore", "!web/**/x\n")
+	f := newTestFilter(t, root)
+	cases := []struct {
+		dir  string
+		want bool
+	}{
+		{".git", false},
+		{"build", false},
+		{"web/foo", true},
+	}
+	for _, c := range cases {
+		if got := f.MayDescend(c.dir); got != c.want {
+			t.Errorf("MayDescend(%q) = %v, want %v", c.dir, got, c.want)
+		}
+	}
+}
+
+// Git anchors a nested pattern when a "/" appears at the beginning or middle
+// of it; a trailing "/" does not count. Anchored patterns match only directly
+// under the .gitignore's directory.
+func TestNestedGitignoreAnchoring(t *testing.T) {
+	cases := []struct {
+		name      string
+		gitignore string // contents of web/.gitignore
+		path      string
+		isDir     bool
+		want      bool // ignored
+	}{
+		// "!dist/.gitkeep" anchors to web/: it re-includes web/dist/.gitkeep only.
+		{"middle slash negation, direct", "!dist/.gitkeep\n", "web/dist/.gitkeep", false, false},
+		{"middle slash negation, nested", "!dist/.gitkeep\n", "web/a/dist/.gitkeep", false, true},
+		// "src/app/" anchors to web/ even with its trailing slash.
+		{"middle slash ignore, direct", "src/app/\n", "web/src/app", true, true},
+		{"middle slash ignore, nested", "src/app/\n", "web/x/src/app", true, false},
+		// "logs/" has only a trailing slash, so it stays unanchored.
+		{"trailing slash only, nested", "logs/\n", "web/x/logs", true, true},
+		// A leading slash anchors, as before.
+		{"leading slash, direct", "/top\n", "web/top", false, true},
+		{"leading slash, nested", "/top\n", "web/x/top", false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, root, "web/.gitignore", c.gitignore)
+			f := newTestFilter(t, root)
+			if got := f.Ignored(c.path, c.isDir); got != c.want {
+				t.Errorf("Ignored(%q, isDir=%v) = %v, want %v", c.path, c.isDir, got, c.want)
+			}
+		})
+	}
+}
+
+// A loose nested negation (no slash) is scoped to its directory but must not
+// make MayDescend walk an ignored folder: git never re-includes beneath one.
+func TestMayDescendLooseNestedNegationDoesNotForceDescent(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "ios/.gitignore", "*.pbxuser\n!default.pbxuser\n")
+	writeTestFile(t, root, "ios/default.pbxuser", "x\n")
+	writeTestFile(t, root, "ios/x.pbxuser", "x\n")
+	writeTestFile(t, root, "ios/node_modules/default.pbxuser", "x\n")
+	f := newTestFilter(t, root)
+	if f.MayDescend("ios/node_modules") {
+		t.Error("MayDescend(ios/node_modules) must be false: a loose nested negation must not force descent")
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["ios/default.pbxuser"]; !ok {
+		t.Error("ios/default.pbxuser must be scanned (re-included by nested negation)")
+	}
+	for _, rel := range []string{"ios/x.pbxuser", "ios/node_modules/default.pbxuser"} {
+		if _, ok := got[rel]; ok {
+			t.Errorf("%s must not be scanned", rel)
+		}
+	}
+}
+
+// An anchored nested negation descends only toward the folder it can reach:
+// "!dist/.gitkeep" in web/.gitignore descends into web/dist, not web/a/dist,
+// and the file it re-includes is scanned.
+func TestNestedGitignoreAnchoredNegationDescent(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "web/.gitignore", "!dist/.gitkeep\n")
+	writeTestFile(t, root, "web/dist/.gitkeep", "x\n")
+	writeTestFile(t, root, "web/dist/assets/app.js", "x\n")
+	writeTestFile(t, root, "web/a/dist/.gitkeep", "x\n")
+	f := newTestFilter(t, root)
+	if !f.MayDescend("web/dist") {
+		t.Error("MayDescend(web/dist) must be true: !dist/.gitkeep can match beneath it")
+	}
+	for _, dir := range []string{"web/a/dist", "web/dist/assets"} {
+		if f.MayDescend(dir) {
+			t.Errorf("MayDescend(%q) must be false: !dist/.gitkeep cannot match beneath it", dir)
+		}
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["web/dist/.gitkeep"]; !ok {
+		t.Error("web/dist/.gitkeep must be scanned (re-included by nested negation)")
+	}
+	for _, rel := range []string{"web/a/dist/.gitkeep", "web/dist/assets/app.js"} {
+		if _, ok := got[rel]; ok {
+			t.Errorf("%s must not be scanned", rel)
+		}
+	}
+}
+
+// A nested directory named "#notes" is a literal directory name, not a
+// comment. Its .gitignore lines must be scoped under it without spurious
+// warnings, and the directory name must not be glob-interpreted.
+func TestNestedGitignoreLiteralDirName(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "#notes/.gitignore", "*.log\n")
+	writeTestFile(t, root, "#notes/app.log", "x\n")
+	writeTestFile(t, root, "app.log", "x\n")
+	f := newTestFilter(t, root)
+	for _, w := range f.Warnings {
+		if strings.Contains(w, "#notes") {
+			t.Errorf("unexpected warning naming #notes: %q", w)
+		}
+	}
+	if !f.Ignored("#notes/app.log", false) {
+		t.Error("#notes/app.log must be ignored by nested *.log")
+	}
+	if f.Ignored("app.log", false) {
+		t.Error("root app.log must not be ignored by nested #notes/.gitignore")
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["#notes/app.log"]; ok {
+		t.Error("#notes/app.log must not be scanned")
+	}
+	if _, ok := got["app.log"]; !ok {
+		t.Error("root app.log must be scanned")
+	}
+}
+
+// A directory named "[id]" contains glob characters but must match itself
+// literally, not "i/" or "d/".
+func TestNestedGitignoreGlobDirNameLiteral(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "[id]/.gitignore", "*.log\n")
+	writeTestFile(t, root, "[id]/app.log", "x\n")
+	writeTestFile(t, root, "i/app.log", "x\n")
+	writeTestFile(t, root, "d/app.log", "x\n")
+	f := newTestFilter(t, root)
+	for _, w := range f.Warnings {
+		t.Errorf("unexpected warning: %q", w)
+	}
+	if !f.Ignored("[id]/app.log", false) {
+		t.Error("[id]/app.log must be ignored by nested *.log")
+	}
+	if f.Ignored("i/app.log", false) {
+		t.Error("i/app.log must not be ignored by [id]/.gitignore")
+	}
+	if f.Ignored("d/app.log", false) {
+		t.Error("d/app.log must not be ignored by [id]/.gitignore")
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["[id]/app.log"]; ok {
+		t.Error("[id]/app.log must not be scanned")
+	}
+	if _, ok := got["i/app.log"]; !ok {
+		t.Error("i/app.log must be scanned")
+	}
+	if _, ok := got["d/app.log"]; !ok {
+		t.Error("d/app.log must be scanned")
+	}
+}
+
+// An unanchored nested negation ("!foo") is Loose: it must not force descent
+// into directories based on name matching alone. It still re-includes matching
+// files at any depth under its directory when they are reached.
+func TestNestedGitignoreUnanchoredNegationIsLoose(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "web/.gitignore", "!keep.txt\n")
+	writeTestFile(t, root, "web/keep.txt", "x\n")
+	writeTestFile(t, root, "web/dist/keep.txt", "x\n")
+	f := newTestFilter(t, root)
+	if f.MayDescend("web/dist") {
+		t.Error("MayDescend(web/dist) must be false: unanchored !keep.txt does not descend")
+	}
+	if f.Ignored("web/keep.txt", false) {
+		t.Error("web/keep.txt must be re-included by nested !keep.txt")
+	}
+	if f.Ignored("web/dist/keep.txt", false) {
+		t.Error("web/dist/keep.txt must be re-included by nested !keep.txt at any depth")
+	}
+}
+
+// A nested negation starting with "**" ("!**/foo") is Loose like an unanchored
+// pattern: it matches a basename at any depth but must not force descent.
+func TestNestedGitignoreStarStarNegationIsLoose(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "web/.gitignore", "!**/keep.txt\n")
+	writeTestFile(t, root, "web/keep.txt", "x\n")
+	writeTestFile(t, root, "web/dist/keep.txt", "x\n")
+	f := newTestFilter(t, root)
+	if f.MayDescend("web/dist") {
+		t.Error("MayDescend(web/dist) must be false: nested !**/keep.txt is Loose and does not force descent")
+	}
+	if f.Ignored("web/dist/keep.txt", false) {
+		t.Error("web/dist/keep.txt must be re-included by nested !**/keep.txt")
+	}
+}
+
+// A bare nested "**" must not match the directory itself, only paths below it.
+// With "**" followed by "!keep.txt", web is not ignored and web/keep.txt is
+// scanned. web/deep/keep.txt is not scanned: web/deep is ignored by "**" and
+// the unanchored "!keep.txt" cannot force descent into an ignored directory.
+func TestNestedGitignoreStarStarMatchesNotSelf(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "web/.gitignore", "**\n!keep.txt\n")
+	writeTestFile(t, root, "web/keep.txt", "x\n")
+	writeTestFile(t, root, "web/deep/keep.txt", "x\n")
+	f := newTestFilter(t, root)
+	// web itself must not be ignored by bare "**"
+	if f.Ignored("web", true) {
+		t.Error("web must not be ignored by nested bare **")
+	}
+	// web is walked into; !keep.txt re-includes web/keep.txt
+	if f.Ignored("web/keep.txt", false) {
+		t.Error("web/keep.txt must be re-included by nested !keep.txt")
+	}
+	// web/deep is ignored by "**"; unanchored !keep.txt cannot descend into it
+	if f.MayDescend("web/deep") {
+		t.Error("MayDescend(web/deep) must be false: unanchored negation does not descend into ignored dir")
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["web/keep.txt"]; !ok {
+		t.Error("web/keep.txt must be scanned")
+	}
+	if _, ok := got["web/deep/keep.txt"]; ok {
+		t.Error("web/deep/keep.txt must not be scanned")
+	}
+}
+
+// A nested "!**/dist/.gitkeep" is not Loose: it descends into subdirectories
+// and re-includes dist/.gitkeep at any depth under web.
+func TestNestedGitignoreStarStarDistGitkeepDescends(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "web/.gitignore", "!**/dist/.gitkeep\n")
+	writeTestFile(t, root, "web/dist/.gitkeep", "x\n")
+	writeTestFile(t, root, "web/a/dist/.gitkeep", "x\n")
+	f := newTestFilter(t, root)
+	if f.Ignored("web/dist/.gitkeep", false) {
+		t.Error("web/dist/.gitkeep must be re-included by nested !**/dist/.gitkeep")
+	}
+	if f.Ignored("web/a/dist/.gitkeep", false) {
+		t.Error("web/a/dist/.gitkeep must be re-included by nested !**/dist/.gitkeep")
+	}
+	got, _, err := Scan(root, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["web/dist/.gitkeep"]; !ok {
+		t.Error("web/dist/.gitkeep must be scanned")
+	}
+	if _, ok := got["web/a/dist/.gitkeep"]; !ok {
+		t.Error("web/a/dist/.gitkeep must be scanned")
+	}
+}
+
+// A user-written anchored nested negation must still descend into the folder
+// it can reach, and must not descend into unrelated ignored folders.
+func TestMayDescendNestedAnchoredNegationStillDescends(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "ios/.gitignore", "c/\na/\n!a/**/b\n")
+	f := newTestFilter(t, root)
+	if !f.MayDescend("ios/a") {
+		t.Error("MayDescend(ios/a) must be true: nested !a/**/b can match beneath it")
+	}
+	if f.MayDescend("ios/c") {
+		t.Error("MayDescend(ios/c) must be false: nested !a/**/b cannot match beneath ios/c")
 	}
 }
