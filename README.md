@@ -53,7 +53,7 @@ to an rclone remote.
 | `hash <file>...` | Print the content identity and size of working files. |
 | `gitignore [path...]` | Add the store directory (`/.velo/`) to each root's `.gitignore`. Idempotent; a store outside the root is left alone. |
 | `install-skill` | Install the bundled Claude Code skill to `~/.claude/skills/velo/SKILL.md`, replacing an older copy. |
-| `version`, `help` | Version and usage. `make` builds stamp the version from the latest git tag (`v0.1.0`); a plain `go build` prints `dev`. |
+| `version`, `help` | Version and usage. `make` builds stamp the version from the latest git tag (`v0.2.0`); a plain `go build` prints `dev`. |
 
 Listings are always sorted newest first and paginated with `--skip`/`--limit`.
 
